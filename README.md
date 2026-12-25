@@ -2,7 +2,7 @@
 
 An IDE for developing Minecraft modpacks, alone or as a team: mods, configs, datapacks and KubeJS scripts in one place, versioned with git and tried in the game with one button.
 
-It supports NeoForge and Fabric from Minecraft 1.21 onwards. This is an early version: see [what has not been tried yet](docs/design.md#step-2-results-december-2026).
+It supports NeoForge and Fabric from Minecraft 1.21 onwards. This is an early version: see [what has not been tried yet](docs/design.md#step-3-results-december-2026).
 
 ## What it does
 
@@ -18,6 +18,9 @@ It supports NeoForge and Fabric from Minecraft 1.21 onwards. This is an early ve
 - **Share**: save versions, get those of the team, and read what changed in plain words. When two people change the same mod, choose mod by mod.
 - **Try a branch** in another window, with its own instance.
 - **Leave notes** on a mod or a file, for you and the team.
+- **Make variants** for a platform or a public: they only keep their differences and follow the pack for the rest.
+- **Prepare a version**: which mods a server needs, which files you may distribute and why, and what changed since the last version, for you to review.
+- **Build and publish** archives for Modrinth and CurseForge, and a server pack. Nothing is sent without your confirmation.
 
 ## Building
 
@@ -35,6 +38,8 @@ cargo run --release -p grindstone-cli -- --help
 
 Mods that are only on CurseForge need your own API key, from [console.curseforge.com](https://console.curseforge.com). It is kept in the keychain of your computer. Without a key, Grindstone lists the files to download by hand.
 
+`grindstone ci-template` adds a GitHub workflow that checks the pack and builds its archives each time the team shares something. This template is under [CC0](https://creativecommons.org/publicdomain/zero/1.0/).
+
 ## A project
 
 | Path | Content |
@@ -43,6 +48,8 @@ Mods that are only on CurseForge need your own API key, from [console.curseforge
 | `pack.lock` | Exact file of each mod, with its hashes and where to download it |
 | `rules.toml` | Files and values that never belong to the project |
 | `content/` | Configs, scripts, datapacks and other files of the pack |
+| `variants/` | What each variant changes in the pack |
+| `changelogs/` | What changed in each published version |
 | `.ide/` | State of this computer, not shared |
 
 Mod files are not in the project. They are stored once per computer, outside of it.

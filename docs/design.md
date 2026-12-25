@@ -241,6 +241,8 @@ A variant is a set of **differences applied to a common base**, not a copy of th
 - add, remove or replace a mod;
 - replace a file, or only some keys of a config.
 
+They are written in `variants/<name>/variant.toml`, next to the files that replace those of the pack.
+
 The IDE shows the effective result of each variant, can launch it and checks its dependencies separately. If a key changed by a variant disappears from the base, it is reported in Problems.
 
 ---
@@ -280,7 +282,8 @@ Two mods targeting the same method are **often compatible**. The information mai
 | Fabric: `environment` | Enforced by the loader |
 | Fabric: client entrypoints only | A clue, not proof |
 | NeoForge: `@Mod(dist = Dist.CLIENT)` | A clue: only concerns the annotated class |
-| CurseForge / Modrinth data | Declarative, sometimes wrong |
+| Modrinth data | Declarative, sometimes wrong. A mod "for servers" is also needed to play alone |
+| What requires it | A mod needed on both sides brings what it requires on both sides |
 | Test on a dedicated server | Confirms or refutes the clues |
 
 - In `neoforge.mods.toml`, the `side` field of a dependency states where **that dependency** is required. It does not describe the side of the mod itself.
@@ -749,6 +752,50 @@ Limits:
 ### Step 3: publishing
 
 Client/server detection and server pack, variants, rights checking, exports, changelog, publishing. Command line and CI template for teams.
+
+#### Step 3 results (December 2026)
+
+Tried on Linux with the same copy of Breizh Craft. Nothing was sent to Modrinth or CurseForge: publishing was tried with a small server on the same computer that answers like them.
+
+| Checked | Result |
+|---|---|
+| Client/server detection | 415 enabled files read in 1.5 s. From the jars alone, 18 mods are recognized as client-only. Once 330 files were found on Modrinth by their hash, 69 files are for the client, 346 are for both sides, and about 85 have no reliable clue |
+| CurseForge archive | 407 files referenced, all with the same project and file numbers as in the original archive of the pack. 8 files are included and to be checked |
+| Modrinth archive | 329 files referenced. 44 of the others are forbidden by their license: the pack cannot go to Modrinth as it is, and the IDE says why for each of them |
+| Variant for Modrinth | The 44 mods left out in one command. The checks then found 4 mods that needed them. The variant takes 4 KB in the project, and has its own instance. The game reached its main menu in 3 min 12 |
+| Variant changed in its own window | A value changed in a config becomes one line in `variant.toml`. The rest of the file keeps following the pack |
+| Server pack | 346 mods and the files of the pack, 1 GB, without client mods nor accepted license |
+| Same project, same archive | Built twice, the archives are identical byte for byte |
+| Changelog | Written from the last version, then opened in the editor to be reviewed |
+| Publishing | 217 MB sent to the local server with its changelog, hidden by default, after a confirmation that recalls where the pack comes from |
+
+What it taught:
+
+- **"Server" on Modrinth includes playing alone.** Dungeon mods are declared as not needed by the client, but removing them from the client would remove the dungeons of a solo world. They are kept on both sides.
+- **Declared sides contradict each other.** A content mod required a library declared for the client only. What a mod for both sides requires is kept on both sides.
+- **An entry point reserved to the client does not hurt on a server**: NeoForge does not start it. When it contradicts the platform, the mod is kept on both sides and shown as unsure.
+- **Licenses are free text**: "ARR", "All Right Reserved", "MIT (code) / All Rights Reserved (assets)". Anything that is not clearly open is to be checked.
+
+Choices made on the way:
+
+- The **result of a variant** is a project like any other, in `.ide/variants`. It is opened, launched and exported with the same code, and what is changed there is brought back as differences.
+- The **server pack does not contain the server**. Its start script downloads the mod loader and Minecraft on the server, and its operator accepts the license.
+- **Tokens** to publish are kept in the keychain, or read from the environment on a build server.
+
+Not tried yet:
+
+- **starting the real dedicated server**, from the IDE and from the scripts of the server pack. It has to download Minecraft's server, whose license only the user can accept. The commands were compared with those of NeoForge's installer, and the trial was only simulated in tests;
+- publishing on the real platforms, whose answers can differ from the documentation;
+- installing the archives in the CurseForge and Modrinth applications;
+- the CI template on GitHub;
+- Fabric, Windows and macOS, as after the previous steps.
+
+Limits:
+
+- **CurseForge's list of approved mods** cannot be read automatically. The IDE links to it, and the user records what they found;
+- without the CurseForge key of someone, a build server cannot get the mods that are only there, nor the files that only exist on the computer of their author. The archives that need them are left out: always the server pack, and the CurseForge archive when the pack includes local files;
+- the content of resource packs, scripts and configs is not checked: only whole files with a license are;
+- a mod isolated after a server crash is named, but its side is not changed without the user.
 
 ### Step 4: opening up
 
