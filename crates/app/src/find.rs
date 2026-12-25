@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use grindstone_engine::{
     index::{self, Catalog, Hit, Place, Recipe},
-    paths::Settings,
+    launcher::Launcher,
 };
 
 use crate::{
@@ -87,8 +87,9 @@ impl Ide {
         self.finder.reading = cx.spawn(async move |this, cx| {
             let catalog = cx
                 .background_spawn(async move {
-                    let prism = Settings::load().prism().ok();
-                    index::catalog(&project, &store, prism.as_deref())
+                    let launcher = Launcher::open().ok();
+                    let files = launcher.as_ref().map(Launcher::root);
+                    index::catalog(&project, &store, files)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {

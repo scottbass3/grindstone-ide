@@ -28,7 +28,7 @@ use gpui_kit::{
 use grindstone_engine::{
     bisect::{self, Next, Search, Symptom, Verdict},
     defaults::{self, Origin},
-    paths::Settings,
+    launcher::Launcher,
     project::Project,
 };
 
@@ -112,8 +112,15 @@ impl Trials {
             cx,
             move |progress| {
                 let store = grindstone_engine::store::Store::open();
-                let prism = Settings::load().prism()?;
-                defaults::generate(&project, &store, &prism, &play_offline(), &cancel, progress)
+                let launcher = Launcher::open()?;
+                defaults::generate(
+                    &project,
+                    &store,
+                    launcher,
+                    &play_offline(),
+                    &cancel,
+                    progress,
+                )
             },
             |this, made, window, cx| {
                 let mut message = format!("{} written by the mods", ui::count(made.files, "file"));
@@ -159,9 +166,15 @@ impl Trials {
             cx,
             move |progress| {
                 let store = grindstone_engine::store::Store::open();
-                let prism = Settings::load().prism()?;
-                let verdict =
-                    search.launch(&project, &store, &prism, &play_offline(), &cancel, progress)?;
+                let launcher = Launcher::open()?;
+                let verdict = search.launch(
+                    &project,
+                    &store,
+                    launcher,
+                    &play_offline(),
+                    &cancel,
+                    progress,
+                )?;
                 let question = match verdict {
                     Verdict::Told => None,
                     Verdict::Ask(question) => Some(question),

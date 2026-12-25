@@ -19,6 +19,7 @@ use gpui_kit::{
 };
 use grindstone_engine::{
     git::{Change, Repository, SavedVersion, Status, Update},
+    launcher::Launcher,
     mods,
     project::{LOCK, MANIFEST, Project},
     run::Instance,
@@ -27,7 +28,7 @@ use grindstone_engine::{
 };
 
 use crate::{
-    ide::{Content, Ide, SideView, prism},
+    ide::{Content, Ide, SideView},
     ui,
 };
 
@@ -213,7 +214,7 @@ impl Ide {
             window,
             cx,
             move |_| {
-                let instance = Instance::find(&project, &prism()?)
+                let instance = Instance::find(&project, &Launcher::open()?)
                     .ok_or_else(|| anyhow::anyhow!("The test instance no longer exists"))?;
                 operation(&Sync::new(&project, &instance.game()))
             },
@@ -251,7 +252,7 @@ impl Ide {
             window,
             cx,
             move |_| {
-                let instance = Instance::find(&project, &prism()?)
+                let instance = Instance::find(&project, &Launcher::open()?)
                     .ok_or_else(|| anyhow::anyhow!("The test instance no longer exists"))?;
                 let file = Sync::new(&project, &instance.game()).take_mod(&store, &path)?;
                 mods::add_known(&mut project, &store, file)?;
@@ -284,7 +285,7 @@ impl Ide {
 
     /// The changes made by the game, with the keys when the format can tell.
     fn difference(&self, path: &str) -> anyhow::Result<(String, Vec<String>)> {
-        let instance = Instance::find(&self.project, &prism()?)
+        let instance = Instance::find(&self.project, &Launcher::open()?)
             .ok_or_else(|| anyhow::anyhow!("The test instance no longer exists"))?;
         let game = instance.game();
         let sync = Sync::new(&self.project, &game);

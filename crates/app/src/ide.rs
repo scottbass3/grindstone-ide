@@ -36,9 +36,10 @@ use grindstone_engine::{
     git::{Branch, Change, PackConflict, Repository, SavedVersion, Status},
     index::{self, Mentions},
     jar::{Inspector, Jar},
+    launcher::Launcher,
     mods::{Found, Missing},
-    paths::{self, Settings},
-    prism::Prism,
+    paths,
+    plugin::{self, Extension, Plugin},
     problems::{self, Problem, Severity},
     project::Project,
     run::{self, Instance},
@@ -54,12 +55,14 @@ use crate::{
     find::Finder,
     game::Game,
     lsp::{self, Client, ScriptProvider},
+    plugins::Form,
     release::State,
     settings,
     shell::CloseProject,
     team::{Summary, Team},
     trials::Trials,
     ui::{self, Job, Worker},
+    versions,
 };
 
 actions!(
@@ -112,6 +115,9 @@ pub enum Content {
     Defaults,
     Culprit,
     Publish,
+    Versions,
+    Plugins,
+    Form(Box<Form>),
 }
 
 pub struct Crash {
@@ -148,6 +154,9 @@ impl OpenTab {
             Content::Defaults => "Configs".into(),
             Content::Culprit => "Find the culprit".into(),
             Content::Publish => "Publish".into(),
+            Content::Versions => "Versions".into(),
+            Content::Plugins => "Plugins".into(),
+            Content::Form(_) => format!("{name} (form)"),
         }
     }
 }
@@ -197,6 +206,8 @@ pub struct Snapshot {
     pub origins: Rc<BTreeMap<String, Origin>>,
     /// Keys that change by themselves and are not ignored yet.
     pub unstable: Rc<Vec<(String, String)>>,
+    /// Those that the user allowed, with what they add.
+    pub plugins: Rc<Vec<(Plugin, Vec<Extension>)>>,
 }
 
 pub struct InstanceState {
@@ -229,6 +240,7 @@ struct Read {
     reference: Option<Reference>,
     origins: BTreeMap<String, Origin>,
     unstable: Vec<(String, String)>,
+    plugins: Vec<(Plugin, Vec<Extension>)>,
 }
 
 pub struct Ide {
@@ -262,6 +274,7 @@ pub struct Ide {
     pub team: Team,
     pub trials: Entity<Trials>,
     pub release: State,
+    pub versions: versions::State,
     watched: Option<Watched>,
     _team_watch: Task<()>,
     pub job: Option<Job>,
@@ -312,10 +325,6 @@ fn is_script(path: &str) -> bool {
     path.starts_with("content/kubejs/") && language(path) == "javascript"
 }
 
-pub fn prism() -> anyhow::Result<Prism> {
-    Prism::open(&Settings::load().prism()?)
-}
-
 /// Files shown in the explorer.
 fn list(project: &Project) -> Vec<String> {
     grindstone_engine::project::files(&project.root)
@@ -328,7 +337,7 @@ fn read(project: &Project, store: &Store, inspector: &Inspector, push: bool) -> 
     let repository = Repository::new(&project.root);
     let project = Project::open(&project.root).map(|mut fresh| {
         // Jobs may have created the instance since.
-        if fresh.local.instance.is_none() {
+        if !fresh.local.has_instance() {
             fresh.local = project.local.clone();
         }
         fresh
@@ -355,6 +364,7 @@ fn read(project: &Project, store: &Store, inspector: &Inspector, push: bool) -> 
         reference: None,
         origins: BTreeMap::new(),
         unstable: Vec::new(),
+        plugins: Vec::new(),
         project,
     };
     let Ok(project) = &read.project else {
@@ -366,6 +376,14 @@ fn read(project: &Project, store: &Store, inspector: &Inspector, push: bool) -> 
     read.problems = problems::find(project, store, &read.jars);
     read.problems
         .extend(variant::check(project, store, inspector));
+    for plugin in plugin::active() {
+        match plugin.extensions(project) {
+            Ok(list) => read.plugins.push((plugin, list)),
+            Err(error) => read.problems.push(plugin::failure(&error)),
+        }
+    }
+    read.problems
+        .extend(plugin::problems(project, &read.plugins));
     read.problems.sort_by_key(|problem| problem.severity);
     // What was changed in this window or by its game becomes differences.
     if let Some(name) = &project.local.variant
@@ -389,8 +407,8 @@ fn read(project: &Project, store: &Store, inspector: &Inspector, push: bool) -> 
         read.unstable = reference.suggestions(project);
         read.reference = Some(reference);
     }
-    if let Ok(prism) = prism()
-        && let Some(instance) = Instance::find(project, &prism)
+    if let Ok(launcher) = Launcher::open()
+        && let Some(instance) = Instance::find(project, &launcher)
     {
         let game = instance.game();
         let running = run::running(&instance.folder).is_some();
@@ -438,7 +456,8 @@ impl Ide {
         let file_filter = input("Find a file");
         let mod_filter = input("Find a mod");
         let message = input("What did you change?");
-        let search = input("Search on Modrinth and CurseForge");
+        let search =
+            input("Search on Modrinth and CurseForge, or paste the address of a GitHub release");
         let console_filter = input("Filter the console");
         let query = input("Search the pack");
         let mut subscriptions = vec![cx.observe_window_activation(window, |this, window, cx| {
@@ -508,6 +527,7 @@ impl Ide {
             finder: Finder::new(query),
             team: Team::default(),
             trials,
+            versions: versions::State::default(),
             release: State::default(),
             watched: None,
             _team_watch: Self::watch_team(window, cx),
@@ -524,9 +544,9 @@ impl Ide {
 
     /// Follows the files on the disk, whoever changes them.
     fn watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let game = prism()
+        let game = Launcher::open()
             .ok()
-            .and_then(|prism| Instance::find(&self.project, &prism))
+            .and_then(|launcher| Instance::find(&self.project, &launcher))
             .map(|instance| instance.game());
         if self
             .watched
@@ -664,6 +684,7 @@ impl Ide {
             reference: read.reference,
             origins: Rc::new(read.origins),
             unstable: Rc::new(read.unstable),
+            plugins: Rc::new(read.plugins),
         };
         let root = self.project.root.clone();
         self.game_problems.retain(|(problem, told)| {
@@ -1267,12 +1288,12 @@ impl Ide {
             window,
             cx,
             move |progress| {
-                let prism = prism()?;
-                let instance = match Instance::find(&project, &prism) {
+                let launcher = Launcher::open()?;
+                let instance = match Instance::find(&project, &launcher) {
                     Some(instance) => instance,
-                    None => Instance::prepare(&mut project, &prism, &store, progress)?.0,
+                    None => Instance::prepare(&mut project, &launcher, &store, progress)?.0,
                 };
-                let report = scripts::generate_types(&project, &prism.root, &instance.game())?;
+                let report = scripts::generate_types(&project, launcher.root(), &instance.game())?;
                 Ok((project, report))
             },
             |this, (project, report), window, cx| {
@@ -1625,6 +1646,7 @@ impl Ide {
                 v_flex()
                     .size_full()
                     .children(self.render_file_notes(&tab.path, cx))
+                    .children(self.render_forms_for(&tab.path, cx))
                     .child(div().flex_1().min_h_0().child(editor))
                     .into_any_element()
             }
@@ -1653,6 +1675,9 @@ impl Ide {
             Content::Defaults => self.render_defaults(cx).into_any_element(),
             Content::Culprit => self.trials.clone().into_any_element(),
             Content::Publish => self.render_release(cx).into_any_element(),
+            Content::Versions => self.render_versions(cx).into_any_element(),
+            Content::Plugins => self.render_plugins(cx).into_any_element(),
+            Content::Form(form) => self.render_form(&tab.path, form, cx),
         }
     }
 
@@ -1861,7 +1886,16 @@ impl Ide {
             None => h_flex()
                 .gap_3()
                 .child(self.now.branch.clone())
-                .child(format!("Minecraft {} · {}", pack.minecraft, pack.loader))
+                .child(
+                    Button::new("versions")
+                        .ghost()
+                        .xsmall()
+                        .label(format!("Minecraft {} · {}", pack.minecraft, pack.loader))
+                        .tooltip("Other versions and loaders")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.show_versions(window, cx);
+                        })),
+                )
                 .into_any_element(),
         };
         StatusBar::new()
@@ -1956,6 +1990,10 @@ impl Ide {
                             ),
                     )
                 })
+                .child(
+                    ui::tool("plugins", IconName::Asterisk, "Plugins")
+                        .on_click(cx.listener(|this, _, window, cx| this.show_plugins(window, cx))),
+                )
                 .child(
                     ui::tool("settings", IconName::Settings, "Settings")
                         .on_click(|_, window, cx| settings::open(window, cx)),

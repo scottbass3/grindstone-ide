@@ -22,8 +22,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{AnyElement, Context, IntoElement, ParentElement as _, Styled as _, Window, div};
 use grindstone_engine::{
     changelog,
+    deploy::{self, Destination, Plan},
     export::{self, Archive, Review},
     git::Repository,
+    github,
+    launcher::Launcher,
     mods,
     pack::{Entry, Side},
     paths::Settings,
@@ -31,13 +34,14 @@ use grindstone_engine::{
     project::Project,
     publish::{self, Channel, Release},
     rights::{self, Target, Verdict},
+    secrets::Secret,
     server,
     side::{self, Confidence, Found},
     summary, variant,
 };
 
 use crate::{
-    ide::{Content, Crash, Ide, prism},
+    ide::{Content, Crash, Ide},
     ui,
 };
 
@@ -49,6 +53,8 @@ pub struct State {
     /// The pack itself when there is none.
     variant: Option<String>,
     target: Option<Target>,
+    /// The archive for Modrinth, on GitHub.
+    to_github: bool,
     channel: Channel,
     visible: bool,
     with_server: bool,
@@ -56,6 +62,8 @@ pub struct State {
     report: Option<Rc<Report>>,
     archive: Option<Archive>,
     server: Option<String>,
+    /// What sending it to a server would change.
+    plan: Option<Rc<Plan>>,
     /// Address of the version on the platform.
     sent: Option<String>,
     cancel: Arc<AtomicBool>,
@@ -79,7 +87,24 @@ impl State {
     fn forget(&mut self) {
         self.archive = None;
         self.server = None;
+        self.plan = None;
         self.sent = None;
+    }
+
+    fn platform(&self) -> String {
+        if self.to_github {
+            "GitHub".into()
+        } else {
+            self.target().to_string()
+        }
+    }
+
+    fn destination(&self, project: &Project) -> Option<String> {
+        if self.to_github {
+            project.manifest.publish.github.clone()
+        } else {
+            publish::destination(project, self.target())
+        }
     }
 }
 
@@ -208,7 +233,7 @@ impl Ide {
                 let name = name.clone();
                 let _ = this.update(cx, |this, cx| {
                     this.change_variant(window, cx, move |project| {
-                        variant::delete(project, &name, prism().ok().as_ref())?;
+                        variant::delete(project, &name, Launcher::open().ok().as_ref())?;
                         Ok(None)
                     });
                 });
@@ -403,16 +428,18 @@ impl Ide {
 
     fn choose_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.release.target();
-        let known = publish::destination(&self.project, target).unwrap_or_default();
+        let known = self.release.destination(&self.project).unwrap_or_default();
+        let to_github = self.release.to_github;
         let hint = match target {
+            _ if to_github => "https://github.com/my-team/my-modpack",
             Target::Modrinth => "my-modpack",
             _ => "123456",
         };
         let this = cx.weak_entity();
         ui::ask(
             "Project to publish to",
-            "Its short name in its address on Modrinth, or its number on CurseForge. Create the \
-             project on the platform first.",
+            "Its short name in its address on Modrinth, its number on CurseForge, or the address \
+             of the repository on GitHub. Create it there first.",
             hint,
             known,
             "Keep",
@@ -426,7 +453,12 @@ impl Ide {
                         cx,
                         move |project, _, _| {
                             let publish = &mut project.manifest.publish;
-                            if target == Target::Modrinth {
+                            if to_github {
+                                let known = github::repository(&id);
+                                publish.github = Some(known.ok_or_else(|| {
+                                    anyhow::anyhow!("This is not the address of a repository")
+                                })?);
+                            } else if target == Target::Modrinth {
                                 publish.modrinth = Some(id);
                             } else {
                                 publish.curseforge = Some(id.parse().map_err(|_| {
@@ -450,7 +482,8 @@ impl Ide {
         let refuse = |text: &str, window: &mut Window, cx: &mut Context<Self>| {
             ui::fail(text, window, cx);
         };
-        let Some(destination) = publish::destination(&report.project, target) else {
+        let platform = self.release.platform();
+        let Some(destination) = self.release.destination(&report.project) else {
             return self.choose_destination(window, cx);
         };
         let Some(changelog) = changelog::read(&self.project) else {
@@ -470,8 +503,13 @@ impl Ide {
             let text = "Save a version of the project first, to find this state again later";
             return refuse(text, window, cx);
         }
-        if publish::secret(target).is_some_and(|secret| secret.read().is_none()) {
-            let text = format!("Add the token of your {target} account in the settings first");
+        let secret = if self.release.to_github {
+            Some(Secret::GitHubToken)
+        } else {
+            publish::secret(target)
+        };
+        if secret.is_some_and(|secret| secret.read().is_none()) {
+            let text = format!("Add the token of your {platform} account in the settings first");
             return refuse(&text, window, cx);
         }
 
@@ -483,7 +521,7 @@ impl Ide {
             .filter(|right| right.verdict == Verdict::Check)
             .count();
         let mut text = format!(
-            "{} {} goes to the project {destination} of {target}, as a {}. {}",
+            "{} {} goes to {destination} on {platform}, as a {}. {}",
             manifest.name,
             manifest.version,
             self.release.channel.id(),
@@ -523,11 +561,12 @@ impl Ide {
         let (project, sides) = (report.project.clone(), report.sides.clone());
         let (store, target) = (self.store.clone(), self.release.target());
         let (channel, visible) = (self.release.channel, self.release.visible);
-        let with_server = self.release.with_server && target == Target::CurseForge;
+        let to_github = self.release.to_github;
+        let with_server = self.release.with_server && (to_github || target == Target::CurseForge);
         let pack = self.project.root.clone();
         ui::run(
             self,
-            format!("Publishing on {target}"),
+            format!("Publishing on {}", self.release.platform()),
             window,
             cx,
             move |progress| {
@@ -543,7 +582,14 @@ impl Ide {
                     channel,
                     visible,
                 };
-                let address = publish::send(&project, target, &release, progress)?;
+                let address = if to_github {
+                    let archives: Vec<&Path> = std::iter::once(release.archive)
+                        .chain(release.server)
+                        .collect();
+                    github::publish(&project, &archives, &release, progress)?
+                } else {
+                    publish::send(&project, target, &release, progress)?
+                };
                 // It is published whatever happens to the mark.
                 let _ = Repository::new(&pack).mark(&format!("v{}", project.manifest.version));
                 Ok(address)
@@ -578,7 +624,10 @@ impl Ide {
     pub fn render_release(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let state = &self.release;
         let manifest = &self.project.manifest;
-        let targets = Target::ALL.map(|target| (target, target.to_string()));
+        let mut targets: Vec<_> = Target::ALL
+            .map(|target| ((target, false), target.to_string()))
+            .into();
+        targets.insert(2, ((Target::Modrinth, true), "GitHub".into()));
         let page = v_flex()
             .size_full()
             .p_6()
@@ -606,11 +655,12 @@ impl Ide {
                 "Where it goes",
                 Self::choice(
                     "target",
-                    targets.into(),
-                    state.target(),
+                    targets,
+                    (state.target(), state.to_github),
                     cx,
-                    |this, target, window, cx| {
+                    |this, (target, to_github), window, cx| {
                         this.release.target = Some(target);
+                        this.release.to_github = to_github;
                         this.release.report = None;
                         this.review(window, cx);
                     },
@@ -1105,8 +1155,11 @@ impl Ide {
                 .children(state.server.clone().map(|text| ui::note(text, cx))),
             cx,
         ));
+        let page = page.when_some(self.render_deployments(cx), |page, buttons| {
+            page.child(section("With your plugins", buttons, cx))
+        });
         if target == Target::Server {
-            return page;
+            return page.child(self.render_deployment(cx));
         }
         let changelog = Button::new("changelog")
             .small()
@@ -1117,7 +1170,7 @@ impl Ide {
             })
             .on_click(cx.listener(|this, _, window, cx| this.write_changelog(window, cx)));
         let channels = Channel::ALL.map(|channel| (channel, channel.id().to_owned()));
-        let destination = match publish::destination(&report.project, target) {
+        let destination = match state.destination(&report.project) {
             Some(id) => format!("Project: {id}"),
             None => "Choose the project…".to_owned(),
         };
@@ -1147,7 +1200,7 @@ impl Ide {
                     cx.notify();
                 },
             ))
-            .when(target == Target::CurseForge, |row| {
+            .when(state.to_github || target == Target::CurseForge, |row| {
                 row.child(Self::choice(
                     "with-server",
                     vec![
@@ -1185,7 +1238,7 @@ impl Ide {
                                 .small()
                                 .primary()
                                 .icon(IconName::ArrowUp)
-                                .label(format!("Publish on {target}…"))
+                                .label(format!("Publish on {}…", state.platform()))
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.publish(window, cx)),
                                 ),
@@ -1196,6 +1249,170 @@ impl Ide {
                 ),
             cx,
         ))
+    }
+}
+
+impl Ide {
+    fn choose_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let known = self.project.local.deploy.clone().unwrap_or_default();
+        let this = cx.weak_entity();
+        ui::ask(
+            "Where the server is",
+            "A folder of this computer, or a computer that you reach with SSH and its folder. \
+             Your SSH keys are used: no password is asked here.",
+            "me@example.com:/srv/minecraft",
+            known,
+            "Keep",
+            window,
+            cx,
+            move |text, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if let Err(error) = Destination::parse(&text) {
+                        return ui::fail(&format!("{error:#}"), window, cx);
+                    }
+                    this.release.plan = None;
+                    this.change_mods(
+                        "Keeping the server",
+                        window,
+                        cx,
+                        move |project, _, _| {
+                            project.local.deploy = Some(text);
+                            project.save_local()
+                        },
+                        |this, (), window, cx| this.compare_server(window, cx),
+                    );
+                });
+            },
+        );
+    }
+
+    fn compare_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(report) = &self.release.report else {
+            return;
+        };
+        let Some(text) = self.project.local.deploy.clone() else {
+            return self.choose_server(window, cx);
+        };
+        let (project, sides) = (report.project.clone(), report.sides.clone());
+        let store = self.store.clone();
+        ui::run(
+            self,
+            "Comparing with the server",
+            window,
+            cx,
+            move |_| deploy::plan(&project, &store, &sides, Destination::parse(&text)?),
+            |this, plan, _, _| this.release.plan = Some(Rc::new(plan)),
+        );
+    }
+
+    fn deploy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(plan) = self.release.plan.clone() else {
+            return;
+        };
+        let this = cx.weak_entity();
+        ui::confirm(
+            "Change the server?",
+            format!(
+                "{} sent and {} removed. The previous version of configs and scripts is kept in \
+                 the folder .grindstone-backup of the server. Stop the server first if it runs, \
+                 then start it again.",
+                ui::count_as(plan.sent.len(), "file is", "files are"),
+                ui::count_as(plan.removed.len(), "file is", "files are"),
+            ),
+            "Send",
+            window,
+            cx,
+            move |window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    let Some(plan) = this.release.plan.take() else {
+                        return;
+                    };
+                    let plan = Plan::clone(&plan);
+                    ui::run(
+                        this,
+                        "Sending the pack to the server",
+                        window,
+                        cx,
+                        move |progress| deploy::run(&plan, progress),
+                        |this, (), window, cx| {
+                            ui::inform("The server has the new files", window, cx);
+                            this.release.server = Some("The server has these files".into());
+                        },
+                    );
+                });
+            },
+        );
+    }
+
+    fn render_deployment(&self, cx: &mut Context<Self>) -> AnyElement {
+        let known = self.project.local.deploy.clone();
+        let place = known
+            .clone()
+            .map_or("Choose the server…".to_owned(), |text| {
+                format!("Server: {text}")
+            });
+        let plan = self.release.plan.as_ref().map(|plan| {
+            let lines = (plan.sent.iter().map(|path| format!("Send {path}")))
+                .chain(plan.removed.iter().map(|path| format!("Remove {path}")))
+                .chain(
+                    plan.foreign
+                        .iter()
+                        .map(|path| format!("Leave {path}, which is not from this pack")),
+                );
+            let lines: Vec<String> = lines.collect();
+            let more = lines.len().saturating_sub(ROWS);
+            let has_changes = !plan.sent.is_empty() || !plan.removed.is_empty();
+            v_flex()
+                .gap_1()
+                .text_sm()
+                .child(format!(
+                    "{} to send, {} to remove, {} already there",
+                    ui::count(plan.sent.len(), "file"),
+                    plan.removed.len(),
+                    plan.unchanged
+                ))
+                .children(lines.into_iter().take(ROWS).map(|line| ui::note(line, cx)))
+                .when(more > 0, |list| {
+                    list.child(ui::note(format!("And {more} more"), cx))
+                })
+                .when(has_changes, |list| {
+                    list.child(
+                        h_flex().pt_1().child(
+                            Button::new("deploy")
+                                .small()
+                                .primary()
+                                .label("Send to the server…")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.deploy(window, cx)),
+                                ),
+                        ),
+                    )
+                })
+        });
+        section(
+            "Send it to a server",
+            v_flex()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(Button::new("server-place").small().label(place).on_click(
+                            cx.listener(|this, _, window, cx| this.choose_server(window, cx)),
+                        ))
+                        .when(known.is_some(), |row| {
+                            row.child(
+                                Button::new("compare-server")
+                                    .small()
+                                    .label("See what would change")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.compare_server(window, cx);
+                                    })),
+                            )
+                        }),
+                )
+                .children(plan),
+            cx,
+        )
     }
 }
 

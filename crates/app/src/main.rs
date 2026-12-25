@@ -6,12 +6,14 @@ mod game;
 mod ide;
 mod lsp;
 mod mods;
+mod plugins;
 mod release;
 mod settings;
 mod shell;
 mod team;
 mod trials;
 mod ui;
+mod versions;
 mod welcome;
 
 use std::{ffi::OsString, path::PathBuf};

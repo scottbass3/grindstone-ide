@@ -16,13 +16,14 @@ use gpui_kit::{
 };
 use grindstone_engine::{
     git::{self, PackConflict, Repository},
+    launcher::Launcher,
     mods,
     summary::{self, Line},
     trial,
 };
 
 use crate::{
-    ide::{Content, Ide, prism},
+    ide::{Content, Ide},
     ui,
 };
 
@@ -369,7 +370,7 @@ impl Ide {
                         "Deleting the copy",
                         window,
                         cx,
-                        move |_| trial::close(&project, prism().ok().as_ref()),
+                        move |_| trial::close(&project, Launcher::open().ok().as_ref()),
                         |_, (), window, _| window.remove_window(),
                     );
                 });

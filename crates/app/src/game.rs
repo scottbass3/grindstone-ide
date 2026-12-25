@@ -22,6 +22,7 @@ use gpui_kit::{
     UniformListScrollHandle, Window, div, uniform_list,
 };
 use grindstone_engine::{
+    launcher::Launcher,
     log::{Level, Record},
     mods, reload,
     run::{self, Event, Follower, Instance},
@@ -30,7 +31,7 @@ use grindstone_engine::{
 };
 
 use crate::{
-    ide::{Bottom, Content, Crash, Ide, prism},
+    ide::{Bottom, Content, Crash, Ide},
     ui,
 };
 
@@ -127,8 +128,8 @@ impl Ide {
         cx.spawn_in(window, async move |this, cx| {
             let results = cx
                 .background_spawn(async move {
-                    let prism = prism()?;
-                    let instance = Instance::find(&project, &prism)
+                    let launcher = Launcher::open()?;
+                    let instance = Instance::find(&project, &launcher)
                         .ok_or_else(|| anyhow::anyhow!("The test instance no longer exists"))?;
                     let results = what.into_iter().map(|what| {
                         let result = reload::request(&instance.folder, &instance.game(), what);
@@ -196,9 +197,10 @@ impl Ide {
                 if !missing.is_empty() {
                     return Ok((project, Err(missing)));
                 }
-                let prism = prism()?;
-                let (instance, pushed) = Instance::prepare(&mut project, &prism, &store, progress)?;
-                let follower = Follower::launch(&prism, &instance, &play_offline())?;
+                let launcher = Launcher::open()?;
+                let (instance, pushed) =
+                    Instance::prepare(&mut project, &launcher, &store, progress)?;
+                let follower = Follower::launch(&launcher, &instance, &play_offline())?;
                 Ok((project, Ok((follower, pushed.conflicts.len()))))
             },
             |this, (project, result), window, cx| {
@@ -215,7 +217,7 @@ impl Ide {
                                 cx,
                             );
                         }
-                        this.follow(follower, "Starting Prism Launcher", window, cx);
+                        this.follow(follower, "Starting", window, cx);
                     }
                     Err(missing) => this.show_missing(missing, window, cx),
                 }
@@ -226,9 +228,16 @@ impl Ide {
 
     /// Follows a game that was already running when the project was opened.
     pub fn follow_running(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Ok(prism) = prism() else { return };
-        if let Some(instance) = Instance::find(&self.project, &prism) {
-            self.follow(Follower::attach(&prism, &instance), "Running", window, cx);
+        let Ok(launcher) = Launcher::open() else {
+            return;
+        };
+        if let Some(instance) = Instance::find(&self.project, &launcher) {
+            self.follow(
+                Follower::attach(&launcher, &instance),
+                "Running",
+                window,
+                cx,
+            );
         }
     }
 
@@ -344,7 +353,7 @@ impl Ide {
             window,
             cx,
             move |_| {
-                let instance = Instance::find(&project, &prism()?)
+                let instance = Instance::find(&project, &Launcher::open()?)
                     .ok_or_else(|| anyhow::anyhow!("The test instance no longer exists"))?;
                 run::stop(&instance.folder)
             },

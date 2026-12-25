@@ -435,6 +435,7 @@ impl Ide {
         let origin = match file {
             Some(file) if file.modrinth.is_some() => "Modrinth",
             Some(file) if file.curseforge.is_some() => "CurseForge",
+            Some(file) if file.github.is_some() => "GitHub",
             _ => "Local file: your team has to get it from you",
         };
         let detail = |label: &'static str, value: String| {
@@ -565,6 +566,7 @@ impl Ide {
                             match result.source {
                                 mods::Source::Modrinth(_) => "Modrinth",
                                 mods::Source::CurseForge(_) => "CurseForge",
+                                mods::Source::GitHub { .. } => "GitHub",
                             },
                             cx,
                         ))

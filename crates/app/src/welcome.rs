@@ -19,7 +19,7 @@ use gpui_kit::{
     Styled as _, Window, div, px,
 };
 use grindstone_engine::{
-    git,
+    archive, git,
     import::{self, Group, Source, Survey},
     mods,
     pack::{Loader, slug},
@@ -134,6 +134,16 @@ impl Welcome {
         }
     }
 
+    fn import_archive(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let work = move |progress: grindstone_engine::Progress| {
+            archive::open(&path, &Store::open(), progress)
+        };
+        let label = "Reading the archive";
+        ui::run(self, label, window, cx, work, |this, source, window, cx| {
+            this.survey(source, window, cx);
+        });
+    }
+
     fn survey(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
         let label = format!("Reading {}", source.manifest.name);
         let work = move |_: grindstone_engine::Progress| Ok(import::survey(source));
@@ -246,6 +256,7 @@ impl Welcome {
     fn render_home(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let busy = self.job.is_some();
         let actions = h_flex()
+            .flex_wrap()
             .gap_2()
             .child(
                 Button::new("open")
@@ -271,6 +282,16 @@ impl Welcome {
                     .disabled(busy)
                     .on_click(cx.listener(|_, _, window, cx| {
                         choose("Import", false, window, cx, Self::import_folder);
+                    })),
+            )
+            .child(
+                Button::new("import-archive")
+                    .label("Import an archive…")
+                    .tooltip("A .mrpack, a CurseForge pack or an exported instance")
+                    .icon(IconName::File)
+                    .disabled(busy)
+                    .on_click(cx.listener(|_, _, window, cx| {
+                        choose("Import", true, window, cx, Self::import_archive);
                     })),
             )
             .child(
@@ -502,6 +523,17 @@ impl Welcome {
                     .font_semibold()
                     .child(format!("Import from {}", survey.source.kind.label())),
             )
+            .children(survey.source.notes.iter().map(|text| {
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .child(
+                        ui::row_icon(IconName::Info, cx.theme().info)
+                            .flex_none()
+                            .mt_1(),
+                    )
+                    .child(div().flex_1().min_w_0().text_sm().child(text.clone()))
+            }))
             .child(field("Name", &review.name))
             .child(field("Minecraft version", &review.minecraft))
             .child(
