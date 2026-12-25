@@ -1,3 +1,5 @@
+mod release;
+
 use std::{
     ffi::OsString,
     io::{IsTerminal as _, Write as _},
@@ -21,7 +23,7 @@ use grindstone_engine::{
     pack::Loader,
     paths::{self, Settings},
     prism::Prism,
-    problems::{self, Severity},
+    problems::{self, Problem, Severity},
     project::Project,
     reload,
     run::{self, Event, Follower, Instance},
@@ -29,7 +31,7 @@ use grindstone_engine::{
     store::Store,
     summary,
     sync::{Kind, Reload, Side, Sync},
-    trial,
+    trial, variant,
     watch::Watcher,
     wrapper,
 };
@@ -41,6 +43,9 @@ struct Cli {
     /// Folder of the project
     #[arg(short = 'C', long, default_value = ".", global = true)]
     project: PathBuf,
+    /// Work on the result of a variant instead of the pack itself
+    #[arg(long, global = true)]
+    variant: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -213,6 +218,8 @@ enum Command {
     },
     /// Generate the types of KubeJS scripts
     Types,
+    #[command(flatten)]
+    Release(release::Command),
     /// Save the CurseForge key read from the standard input in the system keychain
     CurseforgeKey,
 }
@@ -318,7 +325,13 @@ fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     let store = Store::open();
-    let open = || Project::open(&cli.project);
+    let open = || {
+        let project = Project::open(&cli.project)?;
+        match &cli.variant {
+            Some(name) => variant::open(&project, name),
+            None => Ok(project),
+        }
+    };
     match cli.command {
         Command::Instances => {
             for folder in paths::known_instances() {
@@ -345,19 +358,10 @@ fn main() -> Result<()> {
         Command::Problems => {
             let project = open()?;
             let jars = mods::inspect(&project, &store, &Inspector::default());
-            let found = problems::find(&project, &store, &jars);
+            let mut found = problems::find(&project, &store, &jars);
+            found.extend(variant::check(&project, &store, &Inspector::default()));
             for problem in &found {
-                let severity = match problem.severity {
-                    Severity::Error => "error",
-                    Severity::Warning => "warning",
-                    Severity::Info => "info",
-                };
-                println!(
-                    "{severity:7} {}:{}: {}",
-                    problem.path,
-                    problem.line + 1,
-                    problem.message
-                );
+                show_problem(problem);
             }
             println!("{} problems", found.len());
         }
@@ -498,6 +502,7 @@ fn main() -> Result<()> {
             reload::request(&instance.folder, &instance.game(), what)?;
             println!("The game is reloading");
         }
+        Command::Watch if cli.variant.is_some() => bail!("Only the pack itself can be watched"),
         Command::Watch => watch(&cli.project, &store)?,
         Command::Find { query } => {
             let project = open()?;
@@ -604,13 +609,31 @@ fn main() -> Result<()> {
             let report = scripts::generate_types(&project, &prism.root, &instance.game())?;
             println!("{} classes, {} events", report.classes, report.events);
         }
+        Command::Release(command) => release::run(command, &cli.project, open()?, &store)?,
         Command::CurseforgeKey => {
             let mut key = String::new();
             std::io::stdin().read_line(&mut key)?;
             curseforge::set_key(&key)?;
         }
     }
+    if let Some(name) = &cli.variant {
+        variant::capture(&Project::open(&cli.project)?, name)?;
+    }
     Ok(())
+}
+
+fn show_problem(problem: &Problem) {
+    let severity = match problem.severity {
+        Severity::Error => "error",
+        Severity::Warning => "warning",
+        Severity::Info => "info",
+    };
+    println!(
+        "{severity:7} {}:{}: {}",
+        problem.path,
+        problem.line + 1,
+        problem.message
+    );
 }
 
 fn play_offline(name: Option<String>) -> Vec<String> {
