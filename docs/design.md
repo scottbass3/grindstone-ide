@@ -542,7 +542,7 @@ What to plan for:
 
 - **TypeScript server memory**: 0.7 to 1.3 GB with 12,000 classes and 25,000 fake identifiers. Completion then takes 0.2 s, and 1 s the first time. It must therefore be possible to stop the server while the game runs.
 - **Very long lines**: `minecraftinstance.json` is a single 2.2 MB line, and each keystroke in it takes 0.6 s. Such generated files should be opened read-only or reformatted. A 290 KB JSON file of 10,700 lines stays smooth.
-- **Type errors**: the pack's `jsconfig.json` files contain `checkJs: false`. Only syntax errors are therefore reported; a badly written recipe is not.
+- **Type errors**: the pack's `jsconfig.json` files contain `checkJs: false`. Only syntax errors are therefore reported; a badly written recipe is not. Solved in step 1.
 - **Lenient JSON**: three of the pack's configs contain comments in a `.json` file. Validation must give a warning, not an error.
 - **"Accept Both"** can produce a script that makes no sense, which confirms the value of pack-aware merging (§7.3).
 
@@ -671,6 +671,36 @@ NeoForge and Fabric from 1.21 onwards, with systematic testing on 1.21.1.
 - Project → instance push with conflict detection, manual pull from the instance
 
 **Success criterion:** import a real instance, fix a recipe or a config, check the result in game and share the fix with a teammate, without opening another editor or a file manager.
+
+#### Step 1 results (December 2026)
+
+Code in [`crates`](../crates), tried on Linux with a real instance of Breizh Craft (NeoForge 1.21.1, 416 mods and packs, 1288 other files). **The success criterion is met on this pack, except for downloading the mods.** The teammate was a second copy of the application on the same computer, with a local shared repository. Its mods were copied from the first one, and three files removed on purpose were supplied from the command line.
+
+| Checked | Result |
+|---|---|
+| Importing the instance | About 2 s, including the search on Modrinth: 330 files found there, 85 on CurseForge only, 1 local. The instance is untouched |
+| Building the test instance | 1704 files in 3 s, mods linked from the store |
+| Mistake in a recipe | Underlined in the editor, with the right name suggested |
+| Fixing it while the game loads | The script reaches the instance on save, and KubeJS adds the recipe |
+| Sharing | The teammate gets the same pack and launches it. KubeJS reports the shared recipe as added, with no failure; it was not crafted by hand |
+| Same line changed by both | Shown as a conflict, settled in the application, then shared |
+| Crash report | Simulated: names the right mod, which one click disables |
+| Memory, development build | About 350 MB just after opening the project, 200 of them private. Generating the types goes up to 1.2 GB for a few seconds. TypeScript adds about 190 MB. A long session reached 1.15 GB; memory kept after generating the types is now given back, but no long session was measured since |
+
+What it taught:
+
+- **Type errors in scripts**: ProbeJS turns them off in the pack's `jsconfig.json`. The editor turns them back on for itself, except for missing types, which JavaScript cannot express. On the pack's scripts, no false error is left.
+- **Files the game rewrites**: only 3 or 4 differences after each run, such as reload timings. Ignoring them is part of step 2.
+- **Crash Assistant** and similar mods take a requested stop for a crash. The IDE closes what the game leaves behind when it stops it.
+- **Leaving a world** froze the pack once, with the game's own server still running. The cause is not known; stopping from the IDE worked.
+
+Not tried yet:
+
+- downloading from Modrinth and CurseForge, and therefore adding or updating a mod from there. Search and the list of updates work with Modrinth; nothing that needs a CurseForge key was tried;
+- Fabric, Windows and macOS. Launching relies on Linux features and has to be adapted for Windows;
+- real CurseForge and Modrinth App instances, only imitated in tests. The Modrinth App database is not read: the versions come from the logs, and are confirmed by the user;
+- installing TypeScript from the application, and the dialogs that choose a file or a folder;
+- playing with a signed-in account: the game was launched offline.
 
 ### Step 2: fast loop
 
