@@ -6,6 +6,7 @@ mod game;
 mod ide;
 mod lsp;
 mod mods;
+mod release;
 mod settings;
 mod shell;
 mod team;

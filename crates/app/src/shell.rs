@@ -65,8 +65,8 @@ impl Shell {
             Ok(project) => project,
             Err(error) => return ui::fail(&format!("{error:#}"), window, cx),
         };
-        // Copies made to try a branch do not last.
-        if project.local.trial.is_none() {
+        // Copies made to try a branch do not last, and a variant belongs to its pack.
+        if project.local.trial.is_none() && project.local.variant.is_none() {
             let _ = Settings::remember(&project.root);
         }
         window.close_all_dialogs(cx);

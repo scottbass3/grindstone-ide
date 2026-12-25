@@ -46,7 +46,7 @@ use grindstone_engine::{
     store::Store,
     summary::{self, Line},
     sync::{Difference, Reload, Side, Sync},
-    typescript,
+    typescript, variant,
     watch::{Changed, Watcher},
 };
 
@@ -54,6 +54,7 @@ use crate::{
     find::Finder,
     game::Game,
     lsp::{self, Client, ScriptProvider},
+    release::State,
     settings,
     shell::CloseProject,
     team::{Summary, Team},
@@ -110,6 +111,7 @@ pub enum Content {
     Branches,
     Defaults,
     Culprit,
+    Publish,
 }
 
 pub struct Crash {
@@ -145,6 +147,7 @@ impl OpenTab {
             Content::Branches => "Branches".into(),
             Content::Defaults => "Configs".into(),
             Content::Culprit => "Find the culprit".into(),
+            Content::Publish => "Publish".into(),
         }
     }
 }
@@ -258,6 +261,7 @@ pub struct Ide {
     pub finder: Finder,
     pub team: Team,
     pub trials: Entity<Trials>,
+    pub release: State,
     watched: Option<Watched>,
     _team_watch: Task<()>,
     pub job: Option<Job>,
@@ -360,6 +364,21 @@ fn read(project: &Project, store: &Store, inspector: &Inspector, push: bool) -> 
     read.jars = grindstone_engine::mods::inspect(project, store, inspector);
     read.missing = project.missing(store).len();
     read.problems = problems::find(project, store, &read.jars);
+    read.problems
+        .extend(variant::check(project, store, inspector));
+    read.problems.sort_by_key(|problem| problem.severity);
+    // What was changed in this window or by its game becomes differences.
+    if let Some(name) = &project.local.variant
+        && let Err(error) = variant::base(project).and_then(|base| variant::capture(&base, name))
+    {
+        read.problems.push(Problem {
+            severity: Severity::Error,
+            message: format!("The variant {name} cannot be updated: {error:#}"),
+            path: "pack.toml".into(),
+            line: 0,
+            column: 0,
+        });
+    }
     if !read.merging {
         read.unsaved = summary::compare(project, &repository, "HEAD", None, store, inspector)
             .unwrap_or_default();
@@ -405,8 +424,13 @@ fn read(project: &Project, store: &Store, inspector: &Inspector, push: bool) -> 
 impl Ide {
     pub fn new(project: Project, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name = &project.manifest.name;
-        window.set_window_title(&match &project.local.trial {
-            Some(branch) => format!("{name} ({branch}) - Grindstone IDE"),
+        let part = project
+            .local
+            .trial
+            .as_ref()
+            .or(project.local.variant.as_ref());
+        window.set_window_title(&match part {
+            Some(part) => format!("{name} ({part}) - Grindstone IDE"),
             None => format!("{name} - Grindstone IDE"),
         });
         let mut input =
@@ -484,6 +508,7 @@ impl Ide {
             finder: Finder::new(query),
             team: Team::default(),
             trials,
+            release: State::default(),
             watched: None,
             _team_watch: Self::watch_team(window, cx),
             job: None,
@@ -1627,6 +1652,7 @@ impl Ide {
             Content::Branches => self.render_branches(cx).into_any_element(),
             Content::Defaults => self.render_defaults(cx).into_any_element(),
             Content::Culprit => self.trials.clone().into_any_element(),
+            Content::Publish => self.render_release(cx).into_any_element(),
         }
     }
 
@@ -1899,6 +1925,10 @@ impl Ide {
                                 ),
                         )
                 })
+                .when_some(self.project.local.variant.clone(), |this, name| {
+                    let text = format!("Variant {name}: what you change here only changes it");
+                    this.child(ui::note(text, cx))
+                })
                 .child(div().flex_1())
                 .when(self.now.distance.1 > 0 && !self.now.merging, |this| {
                     let count = ui::count(self.now.distance.1, "version");
@@ -1915,6 +1945,17 @@ impl Ide {
                     )
                 })
                 .child(game)
+                .when(self.project.local.variant.is_none(), |this| {
+                    this.child(
+                        Button::new("publish")
+                            .small()
+                            .icon(IconName::ArrowUp)
+                            .label("Publish")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.show_release(window, cx)),
+                            ),
+                    )
+                })
                 .child(
                     ui::tool("settings", IconName::Settings, "Settings")
                         .on_click(|_, window, cx| settings::open(window, cx)),

@@ -83,6 +83,10 @@ pub fn run<V: Worker, T: Send + 'static>(
 }
 
 impl Job {
+    pub fn is(&self, label: &str) -> bool {
+        self.label == label
+    }
+
     pub fn render(&self) -> impl IntoElement + use<> {
         let (done, total, what) = self.progress.lock().unwrap().clone();
         let mut text = self.label.to_string();

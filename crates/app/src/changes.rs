@@ -462,6 +462,15 @@ impl Ide {
             .gap_2()
             .border_b_1()
             .border_color(cx.theme().border);
+        if let Some(name) = &self.project.local.variant {
+            return tools.child(ui::note(
+                format!(
+                    "What you change here goes to variants/{name} in the pack: save and share it \
+                     from the window of the pack."
+                ),
+                cx,
+            ));
+        }
         if now.merging {
             let conflicts = now
                 .changes
