@@ -195,13 +195,14 @@ Knowing which files the tool wrote is not enough: most configs are **generated b
 | Written by the IDE | Project content |
 | **Identical to the default config** | Generated, nothing to version |
 | **Different from the default config** | Probably intended, to be suggested |
+| **Never generated, and its mod is not installed** | Left over from a removed mod, to be suggested for deletion |
 | Changed while the game is closed | Probably a human edit |
 | Changed while the game is running | Ambiguous: in-game setting or automatic write |
 | Matches the exclusion list (`logs/`, `saves/`, `crash-reports/`...) | Runtime state |
 
-**Default config reference.** The IDE launches a blank instance with the mods from the lock, without the project's configs, and records the generated files. This is redone when a mod changes. Two successive generations also reveal unstable values (dates, identifiers, paths), which are candidates for exclusion.
+**Default config reference.** The IDE launches a blank instance with the mods from the lock, without the project's configs, and records the generated files. This is redone when a mod changes. Two separate generations also reveal unstable values (dates, identifiers, lists in random order), which are candidates for exclusion (prototype 3, §11).
 
-Known limitation: some configs only appear when a world or a screen is opened. Ambiguous cases go through review: include, ignore, or always ignore.
+Known limitation: some configs only appear when a world or a screen is opened. The reference therefore needs a second launch, into a small test world. Ambiguous cases go through review: include, ignore, or always ignore.
 
 ### 4.5 Ignored sections
 
@@ -571,9 +572,44 @@ What to plan for:
 - **"Ready" does not mean "working"**: with broken mods, the log goes through the same stages as a normal start.
 - **A healthy start already logs errors**, 3 in the test: narrator, Realms, offline account. The console needs a list of harmless messages, otherwise they hide the real ones.
 - **A forced stop looks like a crash** if the request is not recorded: Java returns code 143.
+- **The first crash report is the one to read**: broken mods often cause a second crash that points to another mod.
+- **Some mods start their own process**: Crash Assistant takes a stop requested by the tool for a crash, opens its window and keeps running after the game.
 - **First launch of a version**: the prototype relies on version metadata that Prism has already downloaded. The IDE must fetch it, or have Prism do so.
 
-Still to be tried: Windows, where the wrapper and stopping work differently, a signed-in account (the tests ran offline), Fabric, a large pack, a crash during play and a crash of Java itself.
+Still to be tried: Windows, where the wrapper and stopping work differently, a signed-in account (the tests ran offline), Fabric, a crash during play and a crash of Java itself. Prototype 3 then used the same code on a pack of 410 mods.
+
+#### Prototype 3 results (December 2026)
+
+Code in [`prototypes/default-configs`](../prototypes/default-configs), tried on Linux with the 410 jars of Breizh Craft S2 and none of its configs. Two separate instances were each launched twice: to the main menu, then into a small world. **Default configs are stable enough to serve as a reference.**
+
+| Checked | Result |
+|---|---|
+| Time per launch | About 2 min to the main menu, with 8 GB of memory for the game |
+| Files generated | 668 at the main menu, 865 after opening a world |
+| Identical files between the two instances | 846 out of 865 |
+| Values that differ | 9 out of 16,936 in TOML and JSON files, 3 of them only by the order of a list |
+| Values changed by the second launch | 5 |
+
+The pack's 1,072 config files, compared with this reference:
+
+| Files | Meaning |
+|---|---|
+| 799 | Same values as the default, or changes on its own: nothing to version |
+| 61 | Customized. In TOML and JSON, 96 values out of 19,829, 24 of which are only version numbers |
+| 140 | Belong to mods that are no longer installed |
+| 39 | `.bak` backups made by the game |
+| 33 | Written by the author (quests, default options, images) or created during play |
+
+What to plan for:
+
+- **Compare values, not text**: list order, comments and dates in comments change without any meaning.
+- **A generation can crash at random**: one launch out of five failed, because two mods changed the same table at the same time. The IDE must try again, in a new instance.
+- **Some mods wait for a click**: a welcome screen, then a warning about the test world (WorldWeaver and BCLib), blocked the automatic opening of the world. A list of known screens is needed, with the setting that turns each one off, and a clear message for the others.
+- **Take the reference after the second launch**: a few mods complete or migrate their own config at that point.
+- **Machine-dependent values** do not show up here, because both generations ran on the same computer. `modelBakingThreadCount`, for example, probably depends on the processor.
+- **Cost**: two launches of 2 min and 8 GB of memory. Generating must stay in the background, on request or when mods change, and not while the game runs.
+
+Still to be tried: another computer, Windows, Fabric, and configs that depend on the pack's KubeJS scripts.
 
 #### Prototype 4 results (December 2026)
 
@@ -684,7 +720,7 @@ Jar inspection
 |---|---|
 | Scope too broad | One step shipped and used before moving on to the next |
 | CurseForge API terms | Written confirmation; the core stays usable with Modrinth and local files |
-| Unstable or incomplete default configs | Prototype 3, then manual review as a fallback |
+| Unstable or incomplete default configs | Few unstable values in prototype 3. Manual review for the files that were never generated |
 | Variety of formats | Two families at first, whole-file comparison for the rest |
 | Dependency on Prism | Isolate it behind an internal interface: prototype 2 uses only its command line, two instance files, its version metadata and the wrapper command |
 | Scripting tools missing on Fabric or recent versions | No core feature depends on them (§1.5) |
