@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use crate::{
     edit,
     jar::{Jar, Kind, Mod},
-    pack::Loader,
+    pack::{Loader, Side},
     project::{MANIFEST, Project, files},
     store::Store,
     version,
@@ -39,11 +39,30 @@ pub struct Problem {
 pub(crate) const CONNECTOR: &str = "connector";
 
 pub fn find(project: &Project, store: &Store, jars: &HashMap<String, Arc<Jar>>) -> Vec<Problem> {
+    find_on(project, store, jars, Side::Client)
+}
+
+/// The same for a server, whose mods can need other things.
+pub fn find_on(
+    project: &Project,
+    store: &Store,
+    jars: &HashMap<String, Arc<Jar>>,
+    side: Side,
+) -> Vec<Problem> {
     let mut problems = files_of_the_lock(project, store);
-    problems.extend(mods(project, jars));
+    problems.extend(mods(project, jars, side));
     problems.extend(syntax(project));
     problems.sort_by(|a, b| (a.severity, &a.path, a.line).cmp(&(b.severity, &b.path, b.line)));
     problems
+}
+
+const MISSING: &str = "files of the pack are not on this computer yet";
+
+impl Problem {
+    /// About this computer rather than about the pack.
+    pub fn is_local(&self) -> bool {
+        self.message.contains(MISSING)
+    }
 }
 
 struct Reporter<'a> {
@@ -93,7 +112,7 @@ fn files_of_the_lock(project: &Project, store: &Store) -> Vec<Problem> {
     if missing > 0 {
         reporter.problems.push(Problem {
             severity: Severity::Error,
-            message: format!("{missing} files of the pack are not on this computer yet: get them from the Mods view"),
+            message: format!("{missing} {MISSING}: get them from the Mods view"),
             path: MANIFEST.into(),
             line: 0,
             column: 0,
@@ -125,7 +144,11 @@ pub(crate) fn plain(id: &str) -> String {
     id.replace('-', "_")
 }
 
-fn mods(project: &Project, jars: &HashMap<String, Arc<Jar>>) -> Vec<Problem> {
+pub(crate) fn mods(
+    project: &Project,
+    jars: &HashMap<String, Arc<Jar>>,
+    side: Side,
+) -> Vec<Problem> {
     let mut reporter = Reporter::new(project);
     let manifest = &project.manifest;
     let loader = manifest.loader;
@@ -134,6 +157,7 @@ fn mods(project: &Project, jars: &HashMap<String, Arc<Jar>>) -> Vec<Problem> {
         .filter(|(_, file)| file.is_mod())
         .filter_map(|(key, file)| Some((key, jars.get(&file.sha512)?)))
         .collect();
+    let is_complete = enabled.len() == project.enabled().filter(|(_, f)| f.is_mod()).count();
     let has_connector = loader == Loader::NeoForge
         && enabled.iter().any(|(_, jar)| {
             jar.mods
@@ -221,6 +245,7 @@ fn mods(project: &Project, jars: &HashMap<String, Arc<Jar>>) -> Vec<Problem> {
             if matches!(id.as_str(), "java" | "fabricloader" if loader == Loader::NeoForge)
                 || id == "java"
                 || foreign && (id.starts_with("fabric") || id == "minecraft")
+                || dependency.side != Side::Both && dependency.side != side
             {
                 continue;
             }
@@ -239,13 +264,16 @@ fn mods(project: &Project, jars: &HashMap<String, Arc<Jar>>) -> Vec<Problem> {
             };
             match (dependency.kind, versions) {
                 (Kind::Required, None) => {
-                    let state = if disabled.contains(&id) {
-                        "disabled"
+                    let (severity, state) = if disabled.contains(&id) {
+                        (Severity::Error, "disabled")
+                    } else if is_complete {
+                        (Severity::Error, "missing")
                     } else {
-                        "missing"
+                        // It may be inside one of the files to get.
+                        (Severity::Warning, "missing or not on this computer yet")
                     };
                     reporter.report(
-                        Severity::Error,
+                        severity,
                         key,
                         format!(
                             "{name} requires {}{wanted}, which is {state}",

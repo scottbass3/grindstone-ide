@@ -54,6 +54,9 @@ pub struct Local {
     /// Branch that this copy of the project was made to try.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trial: Option<String>,
+    /// Variant that this folder shows the result of.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
 }
 
 fn matches(rule: &str, path: &str) -> bool {

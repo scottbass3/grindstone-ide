@@ -226,6 +226,10 @@ impl Repository {
     fn git_accepting<A: AsRef<OsStr>>(&self, arguments: &[A], codes: &[i32]) -> Result<Vec<u8>> {
         let mut command = command();
         // Paths are given as they are, never as patterns.
+        // The result of a variant is a folder inside the project, but not a part of it.
+        if let Some(parent) = self.root.parent() {
+            command.env("GIT_CEILING_DIRECTORIES", parent);
+        }
         command
             .arg("--literal-pathspecs")
             .arg("-C")
@@ -337,6 +341,36 @@ impl Repository {
                 })
             })
             .collect())
+    }
+
+    /// Published versions that led to this one, the last one first.
+    pub fn marks(&self) -> Vec<String> {
+        let arguments = ["tag", "--merged", "HEAD", "--sort=-creatordate"];
+        let names = self.line(&arguments).unwrap_or_default();
+        names.lines().map(str::to_owned).collect()
+    }
+
+    /// Remembers that this state was published. Returns whether the mark is new.
+    pub fn mark(&self, name: &str) -> Result<bool> {
+        let reference = format!("refs/tags/{name}");
+        if self
+            .git(&["rev-parse", "--quiet", "--verify", &reference])
+            .is_ok()
+        {
+            return Ok(false);
+        }
+        self.git(&["tag", "--", name])?;
+        Ok(true)
+    }
+
+    /// Saved versions that changed a file, the last one first.
+    pub fn versions_of(&self, path: &str) -> Vec<String> {
+        let found = self.line(&["log", "--first-parent", "--format=%H", "--", path]);
+        found
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
     }
 
     pub fn remote(&self) -> Option<String> {
@@ -892,6 +926,7 @@ impl MergedPack {
         setting!(loader, "Mod loader");
         setting!(loader_version, "Mod loader version");
         setting!(memory, "Memory");
+        setting!(publish, "Where the pack is published");
 
         let notes: BTreeMap<String, bool> = choices
             .iter()
@@ -944,6 +979,12 @@ fn describe_mod(before: ModState, after: ModState) -> String {
                     None => "removed its note".into(),
                 });
             }
+            if (old.side, old.optional) != (new.side, new.optional) {
+                changes.push("changed where it is needed".into());
+            }
+            if old.permission != new.permission {
+                changes.push("changed the right to distribute it".into());
+            }
             if old.name != new.name {
                 changes.push(format!("renamed it {}", new.name));
             }
@@ -979,6 +1020,7 @@ fn merge_manifests(base: &Manifest, ours: &Manifest, theirs: &Manifest) -> Optio
         )?,
         memory: value(&base.memory, &ours.memory, &theirs.memory)?,
         origin: value(&base.origin, &ours.origin, &theirs.origin)?,
+        publish: value(&base.publish, &ours.publish, &theirs.publish)?,
         mods: pack::merge(&base.mods, &ours.mods, &theirs.mods).ok()?,
         notes: pack::merge(&base.notes, &ours.notes, &theirs.notes).ok()?,
     })

@@ -369,6 +369,7 @@ fn prism(root: &Path) -> Result<Source> {
             minecraft: version("net.minecraft").unwrap_or_default(),
             loader,
             loader_version: version(loader_uid(loader)).unwrap_or_default(),
+            publish: Default::default(),
             memory,
             origin: setting("ManagedPackID").and_then(|id| {
                 let platform = match setting("ManagedPackType")?.as_str() {
@@ -424,6 +425,7 @@ fn prism_index(game: &Path) -> HashMap<String, Known> {
                     project: text(&["update", "modrinth", "mod-id"])?,
                     version: text(&["update", "modrinth", "version"])?,
                     url: text(&["download", "url"]).filter(|url| !url.is_empty())?,
+                    side: None,
                 })
             };
             let curseforge = || {
@@ -842,7 +844,7 @@ pub fn create(
             Entry {
                 name: package.name,
                 disabled: package.disabled,
-                note: None,
+                ..Entry::default()
             },
         );
         lock.files.insert(key, package.file);

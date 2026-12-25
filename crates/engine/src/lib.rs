@@ -1,10 +1,13 @@
 //! Everything Grindstone IDE does, without its interface.
 
 pub mod bisect;
+pub mod changelog;
+pub mod ci;
 pub mod crash;
 pub mod curseforge;
 pub mod defaults;
 pub mod edit;
+pub mod export;
 pub mod git;
 pub mod http;
 pub mod import;
@@ -19,14 +22,20 @@ pub mod paths;
 pub mod prism;
 pub mod problems;
 pub mod project;
+pub mod publish;
 pub mod reload;
+pub mod rights;
 pub mod run;
 pub mod scripts;
+pub mod secrets;
+pub mod server;
+pub mod side;
 pub mod store;
 pub mod summary;
 pub mod sync;
 pub mod trial;
 pub mod typescript;
+pub mod variant;
 pub mod version;
 pub mod watch;
 pub mod world;

@@ -75,11 +75,16 @@ impl Instance {
                 instance
             }
             None => {
-                let id = match &project.local.trial {
-                    Some(branch) => prism.create_named(
+                let own = project
+                    .local
+                    .trial
+                    .as_ref()
+                    .or(project.local.variant.as_ref());
+                let id = match own {
+                    Some(name) => prism.create_named(
                         &project.manifest,
                         &project.root,
-                        &format!("Grindstone, {branch}"),
+                        &format!("Grindstone, {name}"),
                     )?,
                     None => prism.create(&project.manifest, &project.root)?,
                 };

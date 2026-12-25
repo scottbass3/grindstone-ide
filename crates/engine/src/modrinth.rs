@@ -6,7 +6,10 @@ use anyhow::Result;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::{http, pack};
+use crate::{
+    http,
+    pack::{self, Side},
+};
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Version {
@@ -54,6 +57,29 @@ pub struct Project {
     #[serde(default)]
     pub description: String,
     pub project_type: String,
+    #[serde(default)]
+    client_side: String,
+    #[serde(default)]
+    server_side: String,
+    /// One for each kind of version, when they differ.
+    #[serde(default)]
+    environment: Vec<String>,
+}
+
+impl Project {
+    /// Where its author says it is needed. What Modrinth calls a mod for servers also
+    /// runs when playing alone, so that players need it too.
+    pub fn side(&self) -> Option<Side> {
+        if matches!(self.environment.as_slice(), [only] if only == "dedicated_server_only") {
+            return Some(Side::Server);
+        }
+        let is_known = |side: &str| matches!(side, "required" | "optional" | "unsupported");
+        match (self.client_side.as_str(), self.server_side.as_str()) {
+            ("required" | "optional", "unsupported") => Some(Side::Client),
+            (client, server) if is_known(client) && is_known(server) => Some(Side::Both),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -79,6 +105,7 @@ impl Version {
             project: self.project_id.clone(),
             version: self.id.clone(),
             url: file.url.clone(),
+            side: None,
         }
     }
 }
@@ -93,7 +120,7 @@ pub fn folder(project_type: &str) -> Option<&'static str> {
     }
 }
 
-fn url(path: &str) -> String {
+pub(crate) fn url(path: &str) -> String {
     let base = std::env::var("GRINDSTONE_MODRINTH").unwrap_or("https://api.modrinth.com/v2".into());
     format!("{base}{path}")
 }

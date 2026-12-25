@@ -42,6 +42,36 @@ impl fmt::Display for Loader {
     }
 }
 
+/// Where a mod has something to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    Both,
+    Client,
+    Server,
+}
+
+impl Side {
+    pub const ALL: [Side; 3] = [Side::Both, Side::Client, Side::Server];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Side::Both => "Client and server",
+            Side::Client => "Client only",
+            Side::Server => "Server only",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.to_lowercase().as_str() {
+            "both" | "*" => Some(Side::Both),
+            "client" => Some(Side::Client),
+            "server" => Some(Side::Server),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct Manifest {
@@ -55,11 +85,60 @@ pub struct Manifest {
     /// Pack this project was imported from, recalled before publishing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Publish::is_empty")]
+    pub publish: Publish,
     #[serde(default)]
     pub mods: BTreeMap<String, Entry>,
     /// Decisions to remember about files, by path in the project.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub notes: BTreeMap<String, String>,
+}
+
+/// Projects of the platforms where the pack is published.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Publish {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modrinth: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub curseforge: Option<u32>,
+}
+
+impl std::fmt::Display for Publish {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let modrinth = self.modrinth.as_deref().unwrap_or("nothing");
+        let curseforge = self
+            .curseforge
+            .map_or("nothing".into(), |id| id.to_string());
+        write!(f, "{modrinth} on Modrinth and {curseforge} on CurseForge")
+    }
+}
+
+impl Publish {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// What the author of the pack checked about the right to distribute a file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Permission {
+    /// The real license, when the file does not tell it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    /// Where its author agreed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proof: Option<String>,
+    /// On CurseForge's list of approved mods.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub approved: bool,
+}
+
+impl Permission {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// A mod, a resource pack or a shader pack.
@@ -71,6 +150,14 @@ pub struct Entry {
     pub disabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Decided by the author, when the detection is wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<Side>,
+    /// Players can do without it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
+    #[serde(default, skip_serializing_if = "Permission::is_empty")]
+    pub permission: Permission,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -107,6 +194,9 @@ pub struct Modrinth {
     pub project: String,
     pub version: String,
     pub url: String,
+    /// What its page declares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<Side>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

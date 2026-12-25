@@ -1,34 +1,20 @@
 //! CurseForge's API, with the key of the user.
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::{http, pack::Loader};
+use crate::{http, pack::Loader, secrets::Secret};
 
 const MINECRAFT: u32 = 432;
 
-fn entry() -> Result<keyring::Entry> {
-    keyring::Entry::new("grindstone-ide", "curseforge-api-key")
-        .context("the system keychain cannot be used")
-}
-
 pub fn key() -> Option<String> {
-    entry().ok()?.get_password().ok()
+    Secret::CurseForgeKey.read()
 }
 
 /// An empty key removes the current one.
 pub fn set_key(key: &str) -> Result<()> {
-    let entry = entry()?;
-    let result = if key.trim().is_empty() {
-        match entry.delete_credential() {
-            Err(keyring::Error::NoEntry) => Ok(()),
-            result => result,
-        }
-    } else {
-        entry.set_password(key.trim())
-    };
-    result.context("the system keychain refused the change")
+    Secret::CurseForgeKey.save(key)
 }
 
 #[derive(Clone, Debug, Deserialize)]

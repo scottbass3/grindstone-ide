@@ -1,0 +1,63 @@
+# Checks the pack and builds its archives each time the team shares something.
+# To the extent possible under law, the authors of this template have waived all
+# rights to it (CC0-1.0): adapt it freely.
+name: Pack
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Keep the tool and the mods between runs
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/grindstone
+            ~/.local/share/grindstone-ide
+          key: grindstone-${{ hashFiles('pack.lock') }}
+          restore-keys: grindstone-
+
+      - name: Install the tool
+        run: |
+          command -v grindstone > /dev/null || {
+            sudo apt-get update
+            sudo apt-get install --yes libdbus-1-dev pkg-config
+            cargo install --locked --git https://github.com/scottbass3/grindstone-ide grindstone-cli
+          }
+
+      # Files that are only on CurseForge need the personal key of someone, which must
+      # not be shared here. They stay missing, and the steps that need them are skipped.
+      - name: Get the files of the pack
+        run: grindstone fetch || true
+
+      - name: Check the pack
+        run: grindstone check --ci
+
+      - name: Build the archives
+        run: grindstone build --ci --to archives
+
+      # Set the variable MINECRAFT_EULA to "true" in the settings of the repository once
+      # you have read and accepted https://aka.ms/MinecraftEULA
+      - name: Start a server
+        if: vars.MINECRAFT_EULA == 'true'
+        run: grindstone test-server --ci --accept-eula
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archives
+          path: archives
+          if-no-files-found: ignore

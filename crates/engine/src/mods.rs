@@ -126,6 +126,68 @@ pub fn fetch(project: &Project, store: &Store, progress: Progress) -> Result<Vec
     Ok(pool.install(|| missing.par_iter().filter_map(get).collect()))
 }
 
+/// Looks for the files of the pack on Modrinth, by their hash, and for the side their
+/// pages declare. Returns how many were found.
+pub fn find_on_modrinth(project: &mut Project) -> Result<usize> {
+    let unknown: Vec<String> = project
+        .lock
+        .files
+        .values()
+        .filter(|file| file.modrinth.is_none())
+        .map(|file| file.sha512.clone())
+        .collect();
+    let mut found = 0;
+    if !unknown.is_empty() {
+        let versions = modrinth::identify(&unknown)?;
+        for file in project.lock.files.values_mut() {
+            if file.modrinth.is_some() {
+                continue;
+            }
+            let source = versions.get(&file.sha512).and_then(|version| {
+                let same = |found: &&modrinth::VersionFile| found.hashes.sha512 == file.sha512;
+                Some(version.source(version.files.iter().find(same)?))
+            });
+            found += usize::from(source.is_some());
+            file.modrinth = source;
+        }
+        project.save()?;
+    }
+    let without_side = |file: &&File| {
+        let source = file.modrinth.as_ref();
+        file.is_mod() && source.is_some_and(|source| source.side.is_none())
+    };
+    let ids: BTreeSet<String> = project
+        .lock
+        .files
+        .values()
+        .filter(without_side)
+        .filter_map(|file| Some(file.modrinth.as_ref()?.project.clone()))
+        .collect();
+    if !ids.is_empty() {
+        let ids: Vec<String> = ids.into_iter().collect();
+        let sides: HashMap<String, _> = modrinth::projects(&ids)?
+            .into_iter()
+            .filter_map(|project| Some((project.id.clone(), project.side()?)))
+            .collect();
+        for file in project.lock.files.values_mut().filter(|file| file.is_mod()) {
+            if let Some(source) = &mut file.modrinth
+                && source.side.is_none()
+            {
+                source.side = sides.get(&source.project).copied();
+            }
+        }
+    }
+    project.save()?;
+    Ok(found)
+}
+
+/// Changes what the author decided about a mod.
+pub fn decide(project: &mut Project, key: &str, change: impl FnOnce(&mut Entry)) -> Result<()> {
+    let entry = project.manifest.mods.get_mut(key);
+    change(entry.with_context(|| format!("no mod named {key}"))?);
+    project.save()
+}
+
 /// Takes missing files from a file or a folder, such as the downloads.
 pub fn provide(project: &Project, store: &Store, path: &Path) -> Result<Vec<String>> {
     let missing = project.missing(store);

@@ -3,6 +3,7 @@
 pub mod catalog;
 mod classes;
 mod data;
+pub mod dist;
 mod emit;
 mod jars;
 mod kube;
