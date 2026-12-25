@@ -1,0 +1,7 @@
+id = "script-tools"
+name = "Script tools"
+version = "1.0.0"
+description = "Finds what was left to do in the scripts, and shows the settings of Entity Culling as a form."
+license = "MIT"
+api = 1
+permissions = ["project:read", "project:write"]

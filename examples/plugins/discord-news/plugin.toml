@@ -1,0 +1,10 @@
+id = "discord-news"
+name = "Discord news"
+version = "1.0.0"
+description = "Tells a Discord channel that a new version of the pack is available."
+license = "MIT"
+api = 1
+permissions = ["project:read", "network:discord.com"]
+
+[secrets]
+webhook = "Address of the webhook of the channel"
