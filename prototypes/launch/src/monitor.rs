@@ -98,6 +98,7 @@ impl Monitor<'_> {
         let mut counts = [0; 2];
         let mut stage = "";
         let mut broken = false;
+        let mut last_seen = Instant::now();
         loop {
             // Read before the files, so that nothing written before the end is missed.
             let end = run.events().into_iter().find(|e| e["event"] == "exited");
@@ -142,7 +143,10 @@ impl Monitor<'_> {
                 self.stage(&outcome(self.instance, &run, &started, &end));
                 return Ok(());
             }
-            if !is_running(self.instance, &started) && quiet && run.events().len() == 1 {
+            // The wrapper reports the end a little after the process is gone.
+            if is_running(self.instance, &started) {
+                last_seen = Instant::now();
+            } else if last_seen.elapsed() > Duration::from_secs(5) {
                 bail!("the game disappeared without reporting its end");
             }
             sleep(POLL);
@@ -240,8 +244,9 @@ fn crash_report(instance: &Path, started: &Value) -> Option<String> {
                     .and_then(|data| data.modified())
                     .is_ok_and(|time| time >= since)
             })
+            // Broken mods often cause a second crash, the first one tells why.
+            .min_by_key(|entry| entry.metadata().and_then(|data| data.modified()).ok())
             .map(|entry| entry.path())
-            .max()
     };
     if let Some(path) = recent(&game.join("crash-reports"), "crash-") {
         let text = fs::read_to_string(&path).ok()?;
@@ -250,10 +255,13 @@ fn crash_report(instance: &Path, started: &Value) -> Option<String> {
             .skip_while(|line| !line.starts_with("Description:"));
         let description = lines.next()?;
         let exception = lines.find(|line| !line.is_empty()).unwrap_or_default();
-        let causes = text.lines().filter(|line| line.starts_with("Caused by:"));
+        let causes = text.lines().filter(|line| {
+            let line = line.trim_start();
+            line.starts_with("Caused by:") || line.starts_with("Failure message:")
+        });
         let mut result = format!("  {description}\n  {exception}\n");
         for cause in causes {
-            result.push_str(&format!("  {cause}\n"));
+            result.push_str(&format!("  {}\n", cause.trim_start()));
         }
         return Some(format!("{result}  report: {}", path.display()));
     }
