@@ -1,0 +1,28 @@
+[package]
+name = "grindstone-ide"
+description = "IDE for Minecraft modpacks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# Lets a script use the interface, see gpui-kit's TESTING.md.
+driver = ["gpui-kit/driver"]
+
+[dependencies]
+anyhow.workspace = true
+# Pinned on purpose: gpui-kit and GPUI must be upgraded together.
+gpui-kit = { version = "=1.1.0", features = [
+    "tree-sitter-javascript",
+    "tree-sitter-typescript",
+    "tree-sitter-toml",
+    "tree-sitter-yaml",
+    "tree-sitter-markdown",
+] }
+grindstone-engine = { path = "../engine" }
+lsp-types = "0.97"
+serde.workspace = true
+serde_json.workspace = true
+smol = "2"
