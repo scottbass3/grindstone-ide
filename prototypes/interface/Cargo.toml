@@ -1,0 +1,34 @@
+[package]
+name = "interface-prototype"
+description = "Throwaway prototype: a mini modpack IDE with GPUI and gpui-kit"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+# Pinned on purpose: gpui-kit and GPUI must be upgraded together.
+gpui-kit = { version = "=1.1.0", features = [
+    "tree-sitter-javascript",
+    "tree-sitter-typescript",
+    "tree-sitter-toml",
+    "tree-sitter-yaml",
+    "tree-sitter-markdown",
+] }
+anyhow = "1"
+lsp-types = "0.97"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smol = "2"
+
+[features]
+# Drives the real window from a script. See README.md.
+driver = ["gpui-kit/driver"]
+driver-in-release = ["driver", "gpui-kit/driver-in-release"]
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
