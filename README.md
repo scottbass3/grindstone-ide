@@ -68,7 +68,6 @@ Mod files are not in the project. They are stored once per computer, outside of 
 | [`crates/cli`](crates/cli) | The `grindstone` command |
 | [`crates/app`](crates/app) | The application |
 | [`examples/plugins`](examples/plugins) | Plugins to start from |
-| [`prototypes`](prototypes) | Throwaway experiments made before the first version |
 
 The reasons behind these choices are in the [design document](docs/design.md).
 

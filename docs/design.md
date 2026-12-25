@@ -522,7 +522,7 @@ The IDE, its engine and its command line are under **GPL-3.0-or-later**. Any mod
 
 ### Step 0: clear the risks
 
-Five throwaway prototypes:
+Five throwaway prototypes, since removed from the sources. The links below lead to the last version that had them:
 
 1. **Interface**: a mini IDE with GPUI and gpui-kit. Open a pack, edit a KubeJS script with ProbeJS types through a language server, show a diff and resolve a conflict. To be tested on Linux and Windows, with Minecraft running alongside.
 2. **Launching**: create a Prism instance, launch it and follow its logs from the tool.
@@ -532,7 +532,7 @@ Five throwaway prototypes:
 
 #### Prototype 1 results (December 2026)
 
-Code in [`prototypes/interface`](../prototypes/interface), tried on Linux with Breizh Craft S2 (NeoForge 1.21.1, 422 mods). **GPUI and gpui-kit fit the project**, subject to the remaining tests below.
+Code in [`prototypes/interface`](https://github.com/scottbass3/grindstone-ide/tree/224f6eee61a22bba03df1183854af44d29dc5735/prototypes/interface), tried on Linux with Breizh Craft S2 (NeoForge 1.21.1, 422 mods). **GPUI and gpui-kit fit the project**, subject to the remaining tests below.
 
 | Checked | Result |
 |---|---|
@@ -554,7 +554,7 @@ Still to be tried: Windows, Minecraft running alongside, and dockable panels.
 
 #### Prototype 2 results (December 2026)
 
-Code in [`prototypes/launch`](../prototypes/launch), tried on Linux with Prism Launcher 11.1.1, NeoForge 1.21.1 and a small pack (KubeJS, Rhino and Create). **The IDE can create an instance, launch it and follow it to the end through Prism.**
+Code in [`prototypes/launch`](https://github.com/scottbass3/grindstone-ide/tree/224f6eee61a22bba03df1183854af44d29dc5735/prototypes/launch), tried on Linux with Prism Launcher 11.1.1, NeoForge 1.21.1 and a small pack (KubeJS, Rhino and Create). **The IDE can create an instance, launch it and follow it to the end through Prism.**
 
 | Checked | Result |
 |---|---|
@@ -584,7 +584,7 @@ Still to be tried: Windows, where the wrapper and stopping work differently, a s
 
 #### Prototype 3 results (December 2026)
 
-Code in [`prototypes/default-configs`](../prototypes/default-configs), tried on Linux with the 410 jars of Breizh Craft S2 and none of its configs. Two separate instances were each launched twice: to the main menu, then into a small world. **Default configs are stable enough to serve as a reference.**
+Code in [`prototypes/default-configs`](https://github.com/scottbass3/grindstone-ide/tree/224f6eee61a22bba03df1183854af44d29dc5735/prototypes/default-configs), tried on Linux with the 410 jars of Breizh Craft S2 and none of its configs. Two separate instances were each launched twice: to the main menu, then into a small world. **Default configs are stable enough to serve as a reference.**
 
 | Checked | Result |
 |---|---|
@@ -617,7 +617,7 @@ Still to be tried: another computer, Windows, Fabric, and configs that depend on
 
 #### Prototype 4 results (December 2026)
 
-Code in [`prototypes/lossless-editing`](../prototypes/lossless-editing), tried on the 911 TOML, JSON and JSON5 configs of Breizh Craft S2. **Configs can be edited without losing comments or formatting**, by replacing only the affected range of the text.
+Code in [`prototypes/lossless-editing`](https://github.com/scottbass3/grindstone-ide/tree/224f6eee61a22bba03df1183854af44d29dc5735/prototypes/lossless-editing), tried on the 911 TOML, JSON and JSON5 configs of Breizh Craft S2. **Configs can be edited without losing comments or formatting**, by replacing only the affected range of the text.
 
 | Checked | Result |
 |---|---|
@@ -637,7 +637,7 @@ Still to be tried: adding items to lists, and TOML tables without a section of t
 
 #### Prototype 5 results (December 2026)
 
-Code in [`prototypes/static-types`](../prototypes/static-types), tried on Linux with the installed Breizh Craft S2 (410 jars in `mods`, 831 with nested ones). **Types good enough for the pack's scripts can be generated without running the game.**
+Code in [`prototypes/static-types`](https://github.com/scottbass3/grindstone-ide/tree/224f6eee61a22bba03df1183854af44d29dc5735/prototypes/static-types), tried on Linux with the installed Breizh Craft S2 (410 jars in `mods`, 831 with nested ones). **Types good enough for the pack's scripts can be generated without running the game.**
 
 | Checked | Result |
 |---|---|
