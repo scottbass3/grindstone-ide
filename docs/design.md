@@ -103,7 +103,7 @@ The layout follows IDE conventions: explorer on the left, editing tabs in the ce
 ### 3.2 Editing
 
 - **Configs**: text editor with syntax validation, and a form view when the structure is known. Comments and key order are preserved on save.
-- **KubeJS scripts**: highlighting, errors and completion. ProbeJS generates types from the running game; the IDE reuses them when it is available (§1.5).
+- **KubeJS scripts**: highlighting, errors and completion. The types come from the pack's jars, without running the game (prototype 5, §11), or from ProbeJS, which generates them from the running game.
 - **CraftTweaker scripts**: highlighting at first, richer help later.
 - **Datapacks and resource packs**: validation of JSON and of references (missing item, tag or recipe).
 - **Specialized editors** (quests, visual recipes): later, as plugins.
@@ -517,12 +517,13 @@ The IDE, its engine and its command line are under **GPL-3.0-or-later**. Any mod
 
 ### Step 0: clear the risks
 
-Four throwaway prototypes:
+Five throwaway prototypes:
 
 1. **Interface**: a mini IDE with GPUI and gpui-kit. Open a pack, edit a KubeJS script with ProbeJS types through a language server, show a diff and resolve a conflict. To be tested on Linux and Windows, with Minecraft running alongside.
 2. **Launching**: create a Prism instance, launch it and follow its logs from the tool.
 3. **Default configs**: generate them twice on a large pack and measure what varies.
 4. **Lossless editing**: change a real TOML and a real JSON5 file while keeping comments and formatting.
+5. **Static types**: generate the KubeJS types from the jars, without running the game.
 
 #### Prototype 1 results (December 2026)
 
@@ -544,7 +545,32 @@ What to plan for:
 - **Lenient JSON**: three of the pack's configs contain comments in a `.json` file. Validation must give a warning, not an error.
 - **"Accept Both"** can produce a script that makes no sense, which confirms the value of pack-aware merging (§7.3).
 
-Still to be tried: real ProbeJS types, Windows, Minecraft running alongside, and dockable panels.
+Still to be tried: Windows, Minecraft running alongside, and dockable panels.
+
+#### Prototype 5 results (December 2026)
+
+Code in [`prototypes/static-types`](../prototypes/static-types), tried on Linux with the installed Breizh Craft S2 (410 jars in `mods`, 831 with nested ones). **Types good enough for the pack's scripts can be generated without running the game.**
+
+| Checked | Result |
+|---|---|
+| Generation time | 1.4 s for the whole pack |
+| Output | 2,610 classes, 126 events, 11 MB |
+| TypeScript server memory | 265 to 350 MB |
+| Completion among 33,285 items | 0.2 s |
+| Type checking of the 13 scripts, outside strict mode | 0.3 s for the server scripts, no false error |
+| Members used by the scripts that have a type | 114 out of 158; the other 44 are in 4 functions whose parameters have no type, and get one once those are annotated |
+| Vanilla identifiers | All 1,333 items and 1,060 blocks, plus 2 false blocks |
+| Subclasses accepted where their parent is expected | 969 out of 982 |
+
+What to plan for:
+
+- **One launch is still needed at installation**: NeoForge prepares the patched Minecraft classes on first launch. The IDE could run that step itself once it installs the game.
+- **Unknown identifiers must be warnings, not errors**: some mods register blocks that no file in their jar describes.
+- **Value conversions are written by hand** and must be checked with each KubeJS version. A conversion KubeJS declares but we do not know is typed `any`, which avoids false errors.
+- **Type checking uses the IDE's own settings**: the pack's `jsconfig.json` files turn it off, and strict mode rejects the `null` that Java accepts.
+- **Mistakes in the pack become visible**: `create/blaze_burner.js` uses the tag `#neoforge:dusts/glowstone`, which no jar defines. NeoForge provides `#c:dusts/glowstone`.
+
+Not compared with a real ProbeJS export, because the installed pack does not contain ProbeJS. Still to be tried: that comparison, other packs and other KubeJS versions.
 
 ### Step 1: first usable version
 
@@ -613,7 +639,8 @@ Jar inspection
 | Variety of formats | Two families at first, whole-file comparison for the rest |
 | Dependency on Prism and ProbeJS | Isolate them behind an internal interface |
 | Scripting tools missing on Fabric or recent versions | No core feature depends on them (§1.5) |
-| TypeScript server memory on a large pack | Measure with real ProbeJS types, allow stopping it during play |
+| TypeScript server memory on a large pack | Generate only the classes scripts can reach (about 350 MB in prototype 5), allow stopping it during play |
+| Generated types drifting from KubeJS | Unknown conversions typed `any`, comparison with ProbeJS on each KubeJS version |
 | GPUI before 1.0, gpui-kit 1.0 very recent | Pinned versions, engine independent of the interface |
 | gpui-kit depends mostly on one company | Apache-2.0 license: a fork remains possible |
 | IDE tools we have to write ourselves | Minimal version of each in step 1, Zed as a reference |
@@ -645,3 +672,4 @@ Jar inspection
 
 1. **Fabric test pack**: a real pack on 1.21.1.
 2. **Proprietary plugins**: allow them through a written exception to the license, or not? To be settled before accepting outside contributions, because adding it later requires the agreement of all contributors. Such an exception cannot cover code taken from Zed: the two choices are therefore linked.
+3. **Source of the KubeJS types**: generating them from the jars by default, with a ProbeJS export as an optional complement, is recommended after prototype 5. To be confirmed by a comparison with a real export.
