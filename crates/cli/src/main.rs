@@ -2,7 +2,7 @@ use std::{
     ffi::OsString,
     io::{IsTerminal as _, Write as _},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, atomic::AtomicBool},
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -10,9 +10,11 @@ use std::{
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use grindstone_engine::{
+    bisect::{self, Next, Search, Symptom, Verdict},
     crash, curseforge,
+    defaults::{self, Origin, Reference},
     git::{self, Repository, Status, Update},
-    import,
+    import, index,
     jar::Inspector,
     log::Level,
     mods,
@@ -21,10 +23,14 @@ use grindstone_engine::{
     prism::Prism,
     problems::{self, Severity},
     project::Project,
+    reload,
     run::{self, Event, Follower, Instance},
     scripts,
     store::Store,
-    sync::{Kind, Side, Sync},
+    summary,
+    sync::{Kind, Reload, Side, Sync},
+    trial,
+    watch::Watcher,
     wrapper,
 };
 
@@ -60,7 +66,7 @@ enum Command {
     Provide {
         path: PathBuf,
     },
-    /// Search for mods
+    /// Search for mods to add
     Search {
         query: String,
     },
@@ -132,10 +138,111 @@ enum Command {
     },
     /// Ask the game to close
     Stop,
+    /// Ask the running game to read scripts and data again
+    Reload {
+        /// The client scripts instead of the server's
+        #[arg(long)]
+        client: bool,
+    },
+    /// Update the instance each time the project changes
+    Watch,
+    /// Find files, mods, items, recipes and text in the pack
+    Find {
+        query: String,
+    },
+    /// Tell everything the pack does with an item
+    Item {
+        id: String,
+    },
+    /// Never exchange a file, or some of its keys, between the project and the instance
+    Ignore {
+        path: String,
+        keys: Vec<String>,
+    },
+    /// Compare the configs with those that the mods write by themselves
+    Defaults {
+        /// Launch the game twice in a throwaway instance to get them
+        #[arg(long)]
+        generate: bool,
+        /// Play without an account, under this name
+        #[arg(long)]
+        offline: Option<String>,
+    },
+    /// Find which mod causes a problem, by launching the game with fewer mods
+    Bisect {
+        #[command(subcommand)]
+        action: Bisect,
+    },
+    /// Remember a decision about a mod or a file
+    Note {
+        /// Key of a mod, or path in the content folder
+        target: String,
+        /// Nothing to forget it
+        #[arg(default_value = "")]
+        text: String,
+    },
+    /// Tell what changed since the last saved version, or between two versions
+    Summary {
+        #[arg(default_value = "HEAD")]
+        before: String,
+        after: Option<String>,
+    },
+    /// List the branches
+    Branches,
+    /// Start a branch
+    Branch {
+        name: String,
+    },
+    /// Work on another branch
+    Switch {
+        name: String,
+    },
+    /// Bring another branch into the current one
+    Combine {
+        name: String,
+    },
+    /// Open a branch in a folder of its own, to try it
+    Try {
+        branch: String,
+    },
+    /// Delete a copy made by "try", with its instance
+    EndTry,
+    /// Settle conflicts in the list of mods: "key=mine" or "key=theirs"
+    Settle {
+        choices: Vec<String>,
+    },
     /// Generate the types of KubeJS scripts
     Types,
     /// Save the CurseForge key read from the standard input in the system keychain
     CurseforgeKey,
+}
+
+#[derive(Subcommand)]
+enum Bisect {
+    Start {
+        /// When the problem happens: startup, world, or seen if you have to look
+        #[arg(value_parser = ["startup", "world", "seen"])]
+        symptom: String,
+        /// Without the scripts and configs of the pack
+        #[arg(long)]
+        without_content: bool,
+    },
+    /// Launch the game with the next mods to try, until an answer is needed
+    Run {
+        /// Play without an account, under this name
+        #[arg(long)]
+        offline: Option<String>,
+    },
+    /// The problem happened
+    Yes,
+    /// The problem did not happen
+    No,
+    /// Nothing could be told, as when the game crashed for another reason
+    Unsure,
+    /// Take back the last answer
+    Undo,
+    /// Forget this search
+    Stop,
 }
 
 #[derive(Args)]
@@ -364,13 +471,9 @@ fn main() -> Result<()> {
             let mut project = open()?;
             let level = Level::parse(&options.level).context("unknown level")?;
             let (instance, _) = push(&mut project, &store)?;
-            let mut extra = Vec::new();
-            for (option, value) in [("--offline", options.offline), ("--world", options.world)] {
-                extra.extend(
-                    value
-                        .into_iter()
-                        .flat_map(|value| [option.to_owned(), value]),
-                );
+            let mut extra = play_offline(options.offline);
+            if let Some(world) = options.world {
+                extra.extend(["--world".to_owned(), world]);
             }
             follow(
                 &project,
@@ -385,6 +488,115 @@ fn main() -> Result<()> {
             let (prism, instance) = instance(&project)?;
             follow(&project, &store, Follower::attach(&prism, &instance), level);
         }
+        Command::Reload { client } => {
+            let (_, instance) = instance(&open()?)?;
+            let what = if client {
+                Reload::Client
+            } else {
+                Reload::Server
+            };
+            reload::request(&instance.folder, &instance.game(), what)?;
+            println!("Reloaded");
+        }
+        Command::Watch => watch(&cli.project, &store)?,
+        Command::Find { query } => {
+            let project = open()?;
+            let prism = Settings::load().prism().ok();
+            let catalog = index::catalog(&project, &store, prism.as_deref())?;
+            for hit in index::search(&project, Some(&catalog), &query) {
+                match hit {
+                    index::Hit::File(path) => println!("file    {path}"),
+                    index::Hit::Mod(key) => println!("mod     {key}"),
+                    index::Hit::Item(id) => {
+                        println!("item    {id}  {}", catalog.items[&id].name);
+                    }
+                    index::Hit::Recipe(id) => println!("recipe  {id}"),
+                    index::Hit::Text(place) => {
+                        println!("text    {}:{}: {}", place.path, place.line + 1, place.text);
+                    }
+                }
+            }
+        }
+        Command::Item { id } => item(&open()?, &store, &id)?,
+        Command::Ignore { path, keys } => {
+            let mut project = open()?;
+            if keys.is_empty() {
+                project.rules.ignored.push(path);
+            } else {
+                for key in keys {
+                    project.rules.ignore_key(&path, &key);
+                }
+            }
+            project.save_rules()?;
+        }
+        Command::Defaults { generate, offline } => {
+            let project = open()?;
+            if generate {
+                let made = defaults::generate(
+                    &project,
+                    &store,
+                    &Settings::load().prism()?,
+                    &play_offline(offline),
+                    &AtomicBool::new(false),
+                    &stages,
+                )?;
+                println!("{} files written by the mods", made.files);
+                if !made.world {
+                    println!("No world could be opened: some mods may have more configs");
+                }
+            }
+            show_defaults(&project)?;
+        }
+        Command::Bisect { action } => bisect_with(&open()?, &store, action)?,
+        Command::Note { target, text } => mods::set_note(&mut open()?, &target, &text)?,
+        Command::Summary { before, after } => {
+            let project = open()?;
+            let lines = summary::compare(
+                &project,
+                &Repository::new(&project.root),
+                &before,
+                after.as_deref(),
+                &store,
+                &Inspector::default(),
+            )?;
+            let mut topic = None;
+            for line in &lines {
+                if topic.replace(line.topic) != Some(line.topic) {
+                    println!("{}", line.topic.label());
+                }
+                println!("  {}", line.text);
+            }
+            println!("Suggested message: {}", summary::message(&lines));
+        }
+        Command::Branches => {
+            for branch in Repository::new(&open()?.root).branches()? {
+                println!(
+                    "{} {:30} {} {}{}",
+                    if branch.is_current { '*' } else { ' ' },
+                    branch.name,
+                    branch.date,
+                    branch.author,
+                    if branch.is_local { "" } else { " (shared)" }
+                );
+            }
+        }
+        Command::Branch { name } => {
+            println!("{}", Repository::new(&open()?.root).create_branch(&name)?);
+        }
+        Command::Switch { name } => {
+            Repository::new(&open()?.root).switch(&name)?;
+            fetch(&open()?, &store)?;
+        }
+        Command::Combine { name } => {
+            report(&Repository::new(&open()?.root).combine(&name)?);
+        }
+        Command::Try { branch } => {
+            let folder = trial::open(&open()?, &branch)?;
+            println!("{}", folder.display());
+            fetch(&Project::open(&folder)?, &store)?;
+        }
+        Command::EndTry => trial::close(&open()?, prism().ok().as_ref())?,
+        Command::Settle { choices } => settle(&open()?, &choices)?,
         Command::Stop => run::stop(&instance(&open()?)?.1.folder)?,
         Command::Types => {
             let project = open()?;
@@ -397,6 +609,215 @@ fn main() -> Result<()> {
             std::io::stdin().read_line(&mut key)?;
             curseforge::set_key(&key)?;
         }
+    }
+    Ok(())
+}
+
+fn play_offline(name: Option<String>) -> Vec<String> {
+    name.into_iter()
+        .flat_map(|name| ["--offline".to_owned(), name])
+        .collect()
+}
+
+/// One line for each step of a long operation, without its counters.
+fn stages(done: usize, total: usize, text: &str) {
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    if total > 0 {
+        return progress(done, total, text);
+    }
+    let stage = text.split(',').next().unwrap_or(text);
+    let mut last = LAST.lock().unwrap();
+    if *last != stage {
+        println!("{text}");
+        stage.clone_into(&mut last);
+    }
+}
+
+fn watch(folder: &Path, store: &Store) -> Result<()> {
+    push(&mut Project::open(folder)?, store)?;
+    let root = Project::open(folder)?.root;
+    let watcher = Watcher::new(&root, None)?;
+    println!("Watching {}", root.display());
+    loop {
+        if watcher.wait(Duration::from_secs(3600)).is_none() {
+            continue;
+        }
+        // A file can be in the middle of being written: the next change tries again.
+        let result = Project::open(folder).and_then(|mut project| push(&mut project, store));
+        match result {
+            Ok((instance, pushed)) => {
+                for what in pushed.reload {
+                    match reload::request(&instance.folder, &instance.game(), what) {
+                        Ok(()) => println!("Reloaded in the game"),
+                        Err(error) => println!("{error:#}"),
+                    }
+                }
+            }
+            Err(error) => eprintln!("{error:#}"),
+        }
+    }
+}
+
+fn item(project: &Project, store: &Store, id: &str) -> Result<()> {
+    let prism = Settings::load().prism().ok();
+    let catalog = index::catalog(project, store, prism.as_deref())?;
+    if let Some(item) = catalog.items.get(id) {
+        println!("{} ({id})", item.name);
+    }
+    for recipe in catalog.recipes_making(id) {
+        println!("made by   {} ({})", recipe.id, recipe.kind);
+    }
+    for recipe in catalog.recipes_using(id) {
+        println!("used by   {} ({})", recipe.id, recipe.kind);
+    }
+    for tag in catalog.tags_of(id) {
+        println!("tag       {tag}");
+    }
+    for place in index::mentions(project).of(id) {
+        println!(
+            "named in  {}:{}: {}",
+            place.path,
+            place.line + 1,
+            place.text
+        );
+    }
+    Ok(())
+}
+
+fn show_defaults(project: &Project) -> Result<()> {
+    let reference = Reference::open(project)
+        .context("The defaults of these mods are not known yet: use --generate")?;
+    if reference.outdated {
+        println!("Made before the last changes of the mods: some defaults may differ");
+    }
+    let (mut same, mut customized, mut unexpected) = (0, 0, 0);
+    for (path, origin) in reference.origins(project) {
+        match origin {
+            Origin::Default => {
+                same += 1;
+                println!("default     {path}");
+            }
+            Origin::Customized(values) => {
+                customized += 1;
+                let values = values.map_or(String::new(), |count| format!(" ({count} values)"));
+                println!("customized  {path}{values}");
+            }
+            Origin::Unexpected => {
+                unexpected += 1;
+                println!("unexpected  {path}");
+            }
+        }
+    }
+    println!(
+        "{same} left as the mods write them, {customized} customized, {unexpected} that no mod wrote"
+    );
+    for (path, key) in reference.suggestions(project) {
+        println!("changes on its own: {path} {key}");
+    }
+    Ok(())
+}
+
+fn bisect_with(project: &Project, store: &Store, action: Bisect) -> Result<()> {
+    let current = || Search::load(project).context("No search has started");
+    let search = match action {
+        Bisect::Start {
+            symptom,
+            without_content,
+        } => {
+            let symptom = match symptom.as_str() {
+                "startup" => Symptom::Startup,
+                "world" => Symptom::World,
+                _ => Symptom::Seen,
+            };
+            let jars = mods::inspect(project, store, &Inspector::default());
+            Search::new(project, &jars, symptom, !without_content)?
+        }
+        Bisect::Run { offline } => {
+            let mut search = current()?;
+            let (prism, extra) = (Settings::load().prism()?, play_offline(offline));
+            while let Next::Try(mods) = search.next() {
+                println!(
+                    "Launch {} with {} mods, {} left at most",
+                    search.launches_done() + 1,
+                    mods.len(),
+                    search.launches_left()
+                );
+                let cancel = AtomicBool::new(false);
+                match search.launch(project, store, &prism, &extra, &cancel, &stages)? {
+                    Verdict::Told => {}
+                    Verdict::Ask(question) => {
+                        search.save(project)?;
+                        println!("{question} Answer with \"yes\", \"no\" or \"unsure\"");
+                        return Ok(());
+                    }
+                }
+                search.save(project)?;
+            }
+            search
+        }
+        Bisect::Yes | Bisect::No | Bisect::Unsure => {
+            let mut search = current()?;
+            search.answer(match action {
+                Bisect::Yes => Some(true),
+                Bisect::No => Some(false),
+                _ => None,
+            });
+            search
+        }
+        Bisect::Undo => {
+            let mut search = current()?;
+            search.undo();
+            search
+        }
+        Bisect::Stop => return Search::forget(project),
+    };
+    search.save(project)?;
+    match search.next() {
+        Next::Try(mods) => println!(
+            "{} mods to try, {} launches left at most: use \"run\"",
+            mods.len(),
+            search.launches_left()
+        ),
+        Next::Found(keys) => println!(
+            "The problem comes from {}",
+            bisect::names(project, &keys)?.join(" with ")
+        ),
+        Next::Among(keys) => println!(
+            "The problem comes from one of these mods, which cannot be told apart: {}",
+            bisect::names(project, &keys)?.join(", ")
+        ),
+        Next::NotAMod => println!("The problem happens even without any mod"),
+        Next::NotReproduced => {
+            println!(
+                "The problem does not happen in a new instance: it may come from a world or from files of yours"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn settle(project: &Project, choices: &[String]) -> Result<()> {
+    let repository = Repository::new(&project.root);
+    let choices = choices
+        .iter()
+        .map(|choice| match choice.rsplit_once('=') {
+            Some((key, "mine")) => Ok((key.to_owned(), true)),
+            Some((key, "theirs")) => Ok((key.to_owned(), false)),
+            _ => bail!("{choice} should end with =mine or =theirs"),
+        })
+        .collect::<Result<_>>()?;
+    let left = repository.pack_conflicts(&choices)?;
+    if left.is_empty() {
+        repository.settle_pack(&choices)?;
+        if repository.conflicts()?.is_empty() {
+            repository.finish_merge()?;
+            println!("Every conflict is settled");
+        }
+    }
+    for conflict in left {
+        println!("{} ({})", conflict.name, conflict.key);
+        println!("  mine: you {}", conflict.mine);
+        println!("  theirs: the team {}", conflict.theirs);
     }
     Ok(())
 }
