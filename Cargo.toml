@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/cli", "crates/engine", "crates/kube-types"]
+exclude = ["prototypes"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/scottbass3/grindstone-ide"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false

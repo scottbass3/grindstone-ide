@@ -1,0 +1,17 @@
+[package]
+name = "grindstone-cli"
+description = "Command line of Grindstone IDE"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "grindstone"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+grindstone-engine = { path = "../engine" }
