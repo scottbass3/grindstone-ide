@@ -35,7 +35,7 @@ In both cases, some are not developers. The application keeps the look and landm
 
 ### 1.4 Out of scope
 
-- Building another launcher: launching is delegated to an existing one.
+- Building another launcher: launching is delegated to an existing one. Built-in sign-in and game installation may come later (§11, step 4).
 - Developing Java mods: IntelliJ already does this.
 - Hosting or redistributing mods: no mirror, no proxy.
 - Managing player-side updates: the IDE produces the archive, then CurseForge, Modrinth and launchers take over.
@@ -507,7 +507,7 @@ The IDE, its engine and its command line are under **GPL-3.0-or-later**. Any mod
 | Topic | Choice |
 |---|---|
 | **Pakku** | Independent tool, no compatibility planned |
-| **Launching** | Prism Launcher first, for its command-line interface |
+| **Launching** | Prism Launcher first, for its command-line interface. It also handles the Microsoft account and game installation |
 | **GPUI and gpui-kit versions** | Pinned, upgraded deliberately and together |
 
 ---
@@ -575,6 +575,12 @@ Client/server detection and server pack, variants, rights checking, exports, cha
 
 Other loaders and earlier versions, plugin API, deployment, GitHub Releases, archive import, loader × version compatibility matrix.
 
+**Microsoft sign-in**, as an alternative to Prism Launcher: the user signs in, and the IDE downloads the game and installs versions and loaders itself.
+
+- Mojang reviews every new application that asks for access to Minecraft accounts ([process](https://help-redesign.zendesk.com/hc/en-us/articles/38994884924941-Java-Edition-Game-Service-API-Review-or-Application-Process)). The request should be sent well before development starts.
+- It also means storing sign-in tokens securely, and managing Java, libraries and loader installation.
+- Game files come from Mojang's servers and are never redistributed.
+
 ### Dependencies between features
 
 ```
@@ -627,6 +633,7 @@ Jar inspection
 - No compatibility with Pakku.
 - Importing existing instances from the first version.
 - Player-side updates out of scope.
+- Microsoft sign-in and game installation left to Prism Launcher at first, built into the IDE later.
 - NeoForge test pack: [Breizh Craft S2](https://github.com/Breizh-Esport/Breizh-craft-s2).
 - Project language: English, for the interface, the code and the documentation.
 
