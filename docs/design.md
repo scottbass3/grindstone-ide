@@ -308,11 +308,12 @@ Modrinth and CurseForge first, GitHub Releases next, plus local files added by h
 
 ### 6.2 CurseForge API
 
-- **Key**: supplied by the user and stored in the system keychain, never in the project. The terms forbid sharing it.
+- **Key, at first**: each user supplies their own. It is stored in the system keychain, never in the project, because the terms forbid sharing it. Without a key, Modrinth and local files keep working.
+- **Key, later**: once the software is developed, request a key issued for Grindstone, as Prism Launcher has. It would be added to official builds at compile time and kept out of the repository. Users could still replace it with their own.
 - **Cache**: the jar store is a **local, private** cache, like the files a launcher keeps. The tool offers no mirror, no proxy and no sharing of the store between users.
-- **Distribution disabled**: if a mod's author has turned off access for third-party applications, the API does not give access to the file. The IDE opens the mod's page, the user downloads it, then the IDE imports it and checks its hash if the lock file knows it.
+- **Distribution disabled**: if a mod's author has turned off access for third-party applications, the API does not give access to the file. The IDE opens the mod's page, the user downloads it, then the IDE imports it and checks its hash if the lock file knows it. Before that, the IDE can look for the same file on Modrinth by its hash, as Prism Launcher does.
 
-> **To be confirmed.** Our reading is that the clause on caching targets online mirrors and proxies, not a local cache. The text does not make this distinction, however: it forbids to "save or cache any data obtained through the API or SDK" ([terms](https://support.curseforge.com/en/support/solutions/articles/9000207405-curse-forge-3rd-party-api-terms-and-conditions), read in December 2026). They also exclude products competing with CurseForge. This should be confirmed in writing when requesting a key. Until then, API metadata is not stored durably.
+> **To be confirmed.** Our reading is that the clause on caching targets online mirrors and proxies, not a local cache. The text does not make this distinction, however: it forbids to "save or cache any data obtained through the API or SDK" ([terms](https://support.curseforge.com/en/support/solutions/articles/9000207405-curse-forge-3rd-party-api-terms-and-conditions), read in December 2026). They also exclude products competing with CurseForge. This should be confirmed in writing when requesting the Grindstone key, along with whether a key may be embedded in an open source application. Until then, API metadata is not stored durably.
 
 ### 6.3 Importing an existing instance
 
@@ -575,6 +576,8 @@ Client/server detection and server pack, variants, rights checking, exports, cha
 
 Other loaders and earlier versions, plugin API, deployment, GitHub Releases, archive import, loader × version compatibility matrix.
 
+**Grindstone's own CurseForge key**, so that users no longer have to supply one (§6.2).
+
 **Microsoft sign-in**, as an alternative to Prism Launcher: the user signs in, and the IDE downloads the game and installs versions and loaders itself.
 
 - Mojang reviews every new application that asks for access to Minecraft accounts ([process](https://help-redesign.zendesk.com/hc/en-us/articles/38994884924941-Java-Edition-Game-Service-API-Review-or-Application-Process)). The request should be sent well before development starts.
@@ -633,6 +636,7 @@ Jar inspection
 - No compatibility with Pakku.
 - Importing existing instances from the first version.
 - Player-side updates out of scope.
+- CurseForge key supplied by each user at first; a key for Grindstone requested once the software is developed.
 - Microsoft sign-in and game installation left to Prism Launcher at first, built into the IDE later.
 - NeoForge test pack: [Breizh Craft S2](https://github.com/Breizh-Esport/Breizh-craft-s2).
 - Project language: English, for the interface, the code and the documentation.
