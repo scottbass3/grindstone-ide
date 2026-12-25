@@ -36,7 +36,7 @@ pub struct Problem {
 }
 
 /// Lets NeoForge run Fabric mods.
-const CONNECTOR: &str = "connector";
+pub(crate) const CONNECTOR: &str = "connector";
 
 pub fn find(project: &Project, store: &Store, jars: &HashMap<String, Arc<Jar>>) -> Vec<Problem> {
     let mut problems = files_of_the_lock(project, store);
@@ -121,7 +121,7 @@ fn files_of_the_lock(project: &Project, store: &Store) -> Vec<Problem> {
 }
 
 /// Names differ between Fabric mods and their ports.
-fn plain(id: &str) -> String {
+pub(crate) fn plain(id: &str) -> String {
     id.replace('-', "_")
 }
 

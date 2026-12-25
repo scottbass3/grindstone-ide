@@ -13,7 +13,9 @@ use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Progress, edit, git,
+    Progress,
+    edit::{self, Ignored},
+    git,
     pack::File,
     paths,
     project::{Project, files},
@@ -52,6 +54,21 @@ pub struct Pushed {
     pub conflicts: Vec<String>,
     /// To be pushed once the game is closed.
     pub waiting: usize,
+    /// What the running game has to do to see the files it just received.
+    pub reload: BTreeSet<Reload>,
+}
+
+/// How a running game takes a changed file into account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reload {
+    /// `/reload`: server scripts, recipes, loot tables...
+    Server,
+    /// Client scripts.
+    Client,
+    /// Textures, names and models: F3 + T in the game.
+    Assets,
+    /// Only read when the game starts.
+    Restart,
 }
 
 /// Jars and packs put in the instance, by path, with their SHA-512.
@@ -66,11 +83,25 @@ pub struct Sync<'a> {
     base: PathBuf,
 }
 
-/// The game reads these files again on `/reload` or when a world opens.
-fn is_reloadable(path: &str) -> bool {
-    ["kubejs/server_scripts/", "kubejs/data/"]
+/// Folders that the game only reads, so that they can be written while it runs. It could
+/// write other files again when it closes.
+const READ_ONLY: &[(&str, Reload)] = &[
+    ("kubejs/server_scripts/", Reload::Server),
+    ("kubejs/data/", Reload::Server),
+    ("kubejs/client_scripts/", Reload::Client),
+    ("kubejs/assets/", Reload::Assets),
+    ("kubejs/startup_scripts/", Reload::Restart),
+    ("datapacks/", Reload::Server),
+    ("data/", Reload::Server),
+    ("global_packs/", Reload::Server),
+    ("moonlight-global-datapacks/", Reload::Server),
+];
+
+fn reload(path: &str) -> Option<Reload> {
+    READ_ONLY
         .iter()
-        .any(|folder| path.starts_with(folder))
+        .find(|(folder, _)| path.starts_with(folder))
+        .map(|(_, reload)| *reload)
 }
 
 fn read(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
@@ -95,9 +126,9 @@ fn write(root: &Path, path: &str, bytes: Option<&[u8]>) -> Result<()> {
     }
 }
 
-fn same(path: &str, a: Option<&[u8]>, b: Option<&[u8]>) -> bool {
+fn same(path: &str, a: Option<&[u8]>, b: Option<&[u8]>, ignored: &Ignored) -> bool {
     match (a, b) {
-        (Some(a), Some(b)) => edit::same(path, a, b),
+        (Some(a), Some(b)) => ignored.same(path, a, b),
         (a, b) => a.is_none() && b.is_none(),
     }
 }
@@ -114,19 +145,48 @@ struct Versions {
     base: Option<Vec<u8>>,
     project: Option<Vec<u8>>,
     instance: Option<Vec<u8>>,
+    ignored: Ignored,
 }
 
 impl Versions {
+    /// What the instance should contain to follow the project.
+    fn for_instance(&self, path: &str) -> Option<Vec<u8>> {
+        let project = self.project.as_ref()?;
+        Some(match &self.instance {
+            Some(instance) => self.ignored.carry(path, project, instance),
+            None => project.clone(),
+        })
+    }
+
+    /// What the project should contain to follow the instance.
+    fn for_project(&self, path: &str) -> Option<Vec<u8>> {
+        let instance = self.instance.as_ref()?;
+        Some(match &self.project {
+            Some(project) => self.ignored.carry(path, instance, project),
+            None => instance.clone(),
+        })
+    }
+
+    /// The instance's file with the changes of the project, when they are compatible.
+    fn merged(&self, path: &str) -> Option<Vec<u8>> {
+        let (base, instance) = (self.base.as_ref()?, self.instance.as_ref()?);
+        let base = self.ignored.carry(path, base, instance);
+        edit::merge(path, &base, instance, &self.for_instance(path)?).map(String::into_bytes)
+    }
+
     fn difference(&self, path: &str) -> Option<Difference> {
         let (base, project, instance) = (
             self.base.as_deref(),
             self.project.as_deref(),
             self.instance.as_deref(),
         );
-        if same(path, project, instance) {
+        let same = |a, b| same(path, a, b, &self.ignored);
+        if same(project, instance) {
             return None;
         }
-        let side = match (same(path, base, project), same(path, base, instance)) {
+        let side = match (same(base, project), same(base, instance)) {
+            // The game does not decide about a file it was only given to start with.
+            _ if self.ignored.whole => Side::Project,
             (false, true) => Side::Project,
             (true, _) => Side::Instance,
             (false, false) => Side::Both,
@@ -182,6 +242,7 @@ impl<'a> Sync<'a> {
             base: read(&self.base, path)?,
             project: read(&self.project.content(), path)?,
             instance: read(self.game, path)?,
+            ignored: self.project.rules.within(path),
         })
     }
 
@@ -257,29 +318,28 @@ impl<'a> Sync<'a> {
             let versions = self.versions(&path)?;
             let Some(difference) = versions.difference(&path) else {
                 // Same meaning on both sides: this is the new common state.
-                if !same(&path, versions.base.as_deref(), versions.project.as_deref()) {
+                let (base, project) = (versions.base.as_deref(), versions.project.as_deref());
+                if !same(&path, base, project, &Ignored::default()) {
                     write(&self.base, &path, versions.project.as_deref())?;
                 }
                 continue;
             };
             let bytes = match difference.side {
                 Side::Instance => continue,
-                Side::Project => versions.project.clone(),
+                Side::Project => versions.for_instance(&path),
                 // The instance keeps its own changes, which stay to be pulled.
-                Side::Both => match (&versions.base, &versions.instance, &versions.project) {
-                    (Some(base), Some(instance), Some(project)) => {
-                        edit::merge(&path, base, instance, project).map(String::into_bytes)
-                    }
-                    _ => None,
-                },
+                Side::Both => versions.merged(&path),
             };
             if difference.side == Side::Both && bytes.is_none() {
                 pushed.conflicts.push(path);
                 continue;
             }
-            if running && !is_reloadable(&path) {
-                pushed.waiting += 1;
-                continue;
+            if running {
+                let Some(reload) = reload(&path) else {
+                    pushed.waiting += 1;
+                    continue;
+                };
+                pushed.reload.insert(reload);
             }
             write(self.game, &path, bytes.as_deref())?;
             write(&self.base, &path, versions.project.as_deref())?;
@@ -350,7 +410,7 @@ impl<'a> Sync<'a> {
     /// Brings files of the instance into the project, as they are.
     pub fn pull(&self, paths: &[String]) -> Result<()> {
         for path in paths {
-            let bytes = read(self.game, path)?;
+            let bytes = self.versions(path)?.for_project(path);
             write(&self.project.content(), path, bytes.as_deref())?;
             write(&self.base, path, bytes.as_deref())?;
         }
@@ -360,9 +420,9 @@ impl<'a> Sync<'a> {
     /// Replaces the instance's files with those of the project.
     pub fn discard(&self, paths: &[String]) -> Result<()> {
         for path in paths {
-            let bytes = read(&self.project.content(), path)?;
-            write(self.game, path, bytes.as_deref())?;
-            write(&self.base, path, bytes.as_deref())?;
+            let versions = self.versions(path)?;
+            write(self.game, path, versions.for_instance(path).as_deref())?;
+            write(&self.base, path, versions.project.as_deref())?;
         }
         Ok(())
     }
@@ -385,7 +445,31 @@ impl<'a> Sync<'a> {
 
     /// What the instance's version of a file changes to the project's.
     pub fn patch(&self, path: &str) -> Result<String> {
-        let path = paths::safe(path)?;
-        git::compare(&self.project.content().join(path), &self.game.join(path))
+        let inside = paths::safe(path)?;
+        let project = self.project.content().join(inside);
+        let versions = self.versions(path)?;
+        if versions.ignored.is_empty() {
+            return git::compare(&project, &self.game.join(inside));
+        }
+        // Ignored values would hide the others.
+        let shown = self.project.state().join("compared");
+        write(&shown, path, versions.for_project(path).as_deref())?;
+        let patch = git::compare(&project, &shown.join(inside));
+        let _ = fs::remove_dir_all(shown);
+        patch
+    }
+
+    /// Keys that the game changed, when the format can tell.
+    pub fn changed_keys(&self, path: &str) -> Result<Vec<String>> {
+        let versions = self.versions(path)?;
+        let (Some(project), Some(instance)) = (&versions.project, &versions.instance) else {
+            return Ok(Vec::new());
+        };
+        let keys = edit::changed_keys(path, project, instance).unwrap_or_default();
+        Ok(keys
+            .iter()
+            .filter(|key| !versions.ignored.covers(key))
+            .map(|key| edit::join_key(key))
+            .collect())
     }
 }

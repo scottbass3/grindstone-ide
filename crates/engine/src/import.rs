@@ -198,6 +198,7 @@ fn default_rules() -> Rules {
             .chain(BACKUPS)
             .map(|rule| (*rule).to_owned())
             .collect(),
+        ..Rules::default()
     }
 }
 
@@ -205,11 +206,12 @@ fn default_rules() -> Rules {
 fn is_backup(path: &str) -> bool {
     let rules = Rules {
         ignored: BACKUPS.iter().map(|rule| (*rule).to_owned()).collect(),
+        ..Rules::default()
     };
     rules.ignores(path) || path.contains("_backup")
 }
 
-fn classify(path: &str) -> Reason {
+pub(crate) fn classify(path: &str) -> Reason {
     let top = path.split('/').next().unwrap_or(path);
     let known = |list: &[&str]| list.iter().any(|name| name.eq_ignore_ascii_case(top));
     if known(RUNTIME) || default_rules().ignores(path) && !is_backup(path) {
@@ -377,6 +379,7 @@ fn prism(root: &Path) -> Result<Source> {
                 Some(format!("{platform}:{id}"))
             }),
             mods: BTreeMap::new(),
+            notes: BTreeMap::new(),
         },
         known: prism_index(&game),
         game,

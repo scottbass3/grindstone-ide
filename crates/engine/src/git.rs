@@ -1,6 +1,7 @@
 //! Versions of the project, through the `git` program.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
@@ -24,7 +25,7 @@ pub struct Repository {
     root: PathBuf,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Status {
     Added,
     Modified,
@@ -56,6 +57,30 @@ pub enum Update {
     /// Files that both sides changed and that need a choice.
     Conflicts(Vec<String>),
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Branch {
+    pub name: String,
+    pub is_current: bool,
+    /// On this computer, and not only on the shared repository.
+    pub is_local: bool,
+    pub author: String,
+    pub date: String,
+}
+
+/// What both sides changed in the list of mods, or in the settings of the pack.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackConflict {
+    /// To be given back with the choice.
+    pub key: String,
+    pub name: String,
+    pub mine: String,
+    pub theirs: String,
+}
+
+/// Before the keys of conflicts that are not mods.
+const SETTING: &str = "setting:";
+const NOTE: &str = "note:";
 
 fn command() -> Command {
     let mut command = Command::new("git");
@@ -374,15 +399,270 @@ impl Repository {
         if !self.changes()?.is_empty() {
             bail!("Save a version of your changes before getting those of the team");
         }
-        self.git(&["fetch", "--quiet", "origin"])?;
+        self.fetch()?;
         let Some(upstream) = self.upstream()? else {
             return Ok(Update::Nothing);
         };
-        let (_, received) = self.distance()?;
+        self.merge(&upstream, MERGED)
+    }
+
+    /// Contacts the shared repository. Nothing changes in the project.
+    pub fn fetch(&self) -> Result<()> {
+        self.git(&["fetch", "--quiet", "--prune", "origin"])?;
+        Ok(())
+    }
+
+    /// Like `fetch`, for when nobody waits for it: never asks for a password.
+    pub fn look(&self) -> Result<()> {
+        let mut command = command();
+        command
+            .env("SSH_ASKPASS_REQUIRE", "never")
+            .env("GIT_ASKPASS", "true")
+            .env("GCM_INTERACTIVE", "never");
+        let has_own_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
+            || std::env::var_os("GIT_SSH").is_some()
+            || self.line(&["config", "core.sshCommand"]).is_ok();
+        if !has_own_ssh {
+            command.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
+        }
+        command
+            .arg("-C")
+            .arg(&self.root)
+            .args(["fetch", "--quiet", "--prune", "origin"]);
+        run(&mut command, &[0])?;
+        Ok(())
+    }
+
+    /// Version just before another one, to be compared with it.
+    pub fn before(&self, version: &str) -> String {
+        /// Known by git without having been saved.
+        const NOTHING: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        self.line(&["rev-parse", "--verify", "--quiet", &format!("{version}^")])
+            .unwrap_or_else(|_| NOTHING.to_owned())
+    }
+
+    /// Identifier of the last saved version.
+    pub fn head(&self) -> Result<String> {
+        self.line(&["rev-parse", "HEAD"])
+    }
+
+    /// Files that the team changed since the last version in common, with their author.
+    pub fn incoming(&self) -> Result<BTreeMap<String, String>> {
+        let Some(upstream) = self.upstream()? else {
+            return Ok(BTreeMap::new());
+        };
+        let output = self.git(&[
+            "log",
+            "--reverse",
+            "--no-merges",
+            "--name-only",
+            "-z",
+            "--format=%x1e%an%x1f",
+            &format!("HEAD..{upstream}"),
+        ])?;
+        let mut files = BTreeMap::new();
+        for version in String::from_utf8_lossy(&output).split('\x1e').skip(1) {
+            let Some((author, paths)) = version.split_once('\x1f') else {
+                continue;
+            };
+            for path in paths.split('\0').map(|path| path.trim_matches('\n')) {
+                if !path.is_empty() {
+                    files.insert(path.to_owned(), author.to_owned());
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    pub fn branches(&self) -> Result<Vec<Branch>> {
+        let current = self.branch()?;
+        let output = self.line(&[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname)%1f%(authorname)%1f%(committerdate:short)",
+            "refs/heads",
+            "refs/remotes/origin",
+        ])?;
+        let mut branches: Vec<Branch> = Vec::new();
+        for line in output.lines() {
+            let mut fields = line.split('\x1f');
+            let (Some(reference), Some(author), Some(date)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let local = reference.strip_prefix("refs/heads/");
+            let Some(name) = local.or(reference.strip_prefix("refs/remotes/origin/")) else {
+                continue;
+            };
+            if name == "HEAD" {
+                continue;
+            }
+            match branches.iter_mut().find(|known| known.name == name) {
+                Some(known) => known.is_local |= local.is_some(),
+                None => branches.push(Branch {
+                    name: name.to_owned(),
+                    is_current: name == current,
+                    is_local: local.is_some(),
+                    author: author.to_owned(),
+                    date: date.to_owned(),
+                }),
+            }
+        }
+        branches.sort_by_key(|branch| !branch.is_current);
+        Ok(branches)
+    }
+
+    /// The most recent of the local branch and the shared one.
+    pub fn tip(&self, branch: &str) -> Result<String> {
+        let (local, shared) = (
+            format!("refs/heads/{branch}"),
+            format!("refs/remotes/origin/{branch}"),
+        );
+        let exists = |name: &str| {
+            self.git(&["rev-parse", "--verify", "--quiet", name])
+                .is_ok()
+        };
+        Ok(match (exists(&local), exists(&shared)) {
+            (true, true) => {
+                let behind = self.line(&["rev-list", "--count", &format!("{shared}..{local}")])?;
+                if behind == "0" { shared } else { local }
+            }
+            (true, false) => local,
+            (false, true) => shared,
+            (false, false) => bail!("There is no branch named {branch}"),
+        })
+    }
+
+    /// Starts a branch from the current version. Unsaved changes follow.
+    pub fn create_branch(&self, name: &str) -> Result<String> {
+        let name = pack::slug(name);
+        if name.is_empty() {
+            bail!("Give this branch a name");
+        }
+        if self.tip(&name).is_ok() {
+            bail!("There is already a branch named {name}");
+        }
+        self.git(&["checkout", "--quiet", "-b", &name])?;
+        Ok(name)
+    }
+
+    fn need_saved(&self, action: &str) -> Result<()> {
+        if self.is_merging() {
+            bail!("Finish the current merge first");
+        }
+        if !self.changes()?.is_empty() {
+            bail!("Save a version of your changes before {action}");
+        }
+        Ok(())
+    }
+
+    pub fn switch(&self, branch: &str) -> Result<()> {
+        self.need_saved("changing branch")?;
+        self.tip(branch)?;
+        self.git(&["checkout", "--quiet", branch])
+            .map_err(|error| {
+                if error.to_string().contains("already") {
+                    anyhow::anyhow!("The branch {branch} is open in its own folder, to be tried")
+                } else {
+                    error
+                }
+            })?;
+        Ok(())
+    }
+
+    /// Brings the versions of another branch into the current one.
+    pub fn combine(&self, branch: &str) -> Result<Update> {
+        self.need_saved("combining branches")?;
+        let tip = self.tip(branch)?;
+        self.merge(&tip, &format!("Bring in the branch {branch}"))
+    }
+
+    /// Opens a branch in a folder of its own, next to the current work.
+    pub fn open_aside(&self, branch: &str, folder: &Path) -> Result<()> {
+        self.tip(branch)?;
+        self.git(&["worktree", "prune"])?;
+        if folder.join(MANIFEST).exists() {
+            return Ok(());
+        }
+        let folder = folder.to_string_lossy().into_owned();
+        self.git(&["worktree", "add", "--quiet", &folder, branch])
+            .map_err(|error| {
+                if error.to_string().contains("already") {
+                    anyhow::anyhow!("The branch {branch} is the one you are working on")
+                } else {
+                    error
+                }
+            })?;
+        Ok(())
+    }
+
+    /// Deletes a folder made by `open_aside`. Its branch stays.
+    pub fn close_aside(&self, folder: &Path) -> Result<()> {
+        let other = Self::new(folder);
+        if !other.changes()?.is_empty() {
+            bail!("This copy has changes that were not saved");
+        }
+        // The state of the IDE is ignored by git, which would refuse to delete it.
+        self.git(&["worktree", "remove", "--force", &folder.to_string_lossy()])?;
+        Ok(())
+    }
+
+    /// Folder of the project itself, when this one was made to try a branch.
+    pub fn main_folder(&self) -> Result<PathBuf> {
+        let common = self.line(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+        let folder = Path::new(&common).parent();
+        Ok(folder.context("no project folder")?.to_owned())
+    }
+
+    /// Last version in common with another one.
+    pub fn common(&self, other: &str) -> Result<String> {
+        self.line(&["merge-base", "HEAD", other])
+    }
+
+    /// Files that differ between two versions, or with the project's folder now.
+    pub fn changed_between(&self, before: &str, after: Option<&str>) -> Result<Vec<Change>> {
+        let mut arguments = vec!["diff", "--name-status", "--no-renames", "-z", before];
+        arguments.extend(after);
+        arguments.push("--");
+        let output = self.git(&arguments)?;
+        let output = String::from_utf8_lossy(&output).into_owned();
+        let mut fields = output.split('\0');
+        let mut changes = Vec::new();
+        while let (Some(code), Some(path)) = (fields.next(), fields.next()) {
+            changes.push(Change {
+                path: path.to_owned(),
+                status: match code {
+                    "A" => Status::Added,
+                    "D" => Status::Deleted,
+                    "U" => Status::Conflict,
+                    _ => Status::Modified,
+                },
+                tracked: true,
+            });
+        }
+        if after.is_none() {
+            changes.extend(self.changes()?.into_iter().filter(|change| !change.tracked));
+        }
+        Ok(changes)
+    }
+
+    /// Patch of one file between two versions, or with the project's folder now.
+    pub fn patch_between(&self, before: &str, after: Option<&str>, path: &str) -> Result<String> {
+        let mut arguments = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
+        arguments.extend(["--src-prefix=a/", "--dst-prefix=b/", before]);
+        arguments.extend(after);
+        arguments.extend(["--", path]);
+        Ok(String::from_utf8_lossy(&self.git(&arguments)?).into_owned())
+    }
+
+    fn merge(&self, other: &str, message: &str) -> Result<Update> {
+        let received = self.line(&["rev-list", "--count", &format!("HEAD..{other}")])?;
+        let received: usize = received.parse()?;
         if received == 0 {
             return Ok(Update::Nothing);
         }
-        self.git_accepting(&["merge", "--quiet", "-m", MERGED, &upstream], &[0, 1])?;
+        self.git_accepting(&["merge", "--quiet", "-m", message, other], &[0, 1])?;
         if !self.is_merging() {
             return Ok(Update::Received(received));
         }
@@ -398,6 +678,58 @@ impl Repository {
         }
         self.finish_merge()?;
         Ok(Update::Received(received))
+    }
+
+    /// The three sides of a file in conflict: common version, mine, and the team's.
+    fn sides<T>(&self, path: &str, parse: impl Fn(&str) -> Result<T>) -> Result<[T; 3]> {
+        let read = |side: &str| {
+            let bytes = self
+                .show(side, path)
+                // Not in conflict: only this version matters.
+                .or_else(|| self.show(":0", path))
+                .with_context(|| format!("{path} cannot be read"))?;
+            parse(&String::from_utf8(bytes)?)
+        };
+        if self.show(":1", path).is_some() {
+            return Ok([read(":1")?, read(":2")?, read(":3")?]);
+        }
+        // Git already combined it, line by line.
+        let version = |name: &str| {
+            let bytes = self
+                .show(name, path)
+                .with_context(|| format!("{path} cannot be read"))?;
+            parse(&String::from_utf8(bytes)?)
+        };
+        let base = self.line(&["merge-base", "HEAD", "MERGE_HEAD"])?;
+        Ok([version(&base)?, version("HEAD")?, version("MERGE_HEAD")?])
+    }
+
+    fn merged_pack(&self, choices: &BTreeMap<String, bool>) -> Result<MergedPack> {
+        let manifests = self.sides(MANIFEST, Manifest::parse)?;
+        let locks = self.sides(LOCK, Lock::parse)?;
+        Ok(MergedPack::new(manifests, locks, choices))
+    }
+
+    pub fn has_pack_conflict(&self) -> Result<bool> {
+        let conflicts = self.conflicts()?;
+        Ok(conflicts
+            .iter()
+            .any(|path| path == MANIFEST || path == LOCK))
+    }
+
+    /// What is left to choose in the list of mods, mod by mod.
+    pub fn pack_conflicts(&self, choices: &BTreeMap<String, bool>) -> Result<Vec<PackConflict>> {
+        Ok(self.merged_pack(choices)?.conflicts)
+    }
+
+    /// Writes the list of mods once everything is chosen: `true` keeps mine.
+    pub fn settle_pack(&self, choices: &BTreeMap<String, bool>) -> Result<()> {
+        let merged = self.merged_pack(choices)?;
+        if let Some(conflict) = merged.conflicts.first() {
+            bail!("Choose what to do with {} first", conflict.name);
+        }
+        self.resolve(MANIFEST, &toml::to_string(&merged.manifest)?)?;
+        self.resolve(LOCK, &merged.lock.text()?)
     }
 
     pub fn conflicts(&self) -> Result<Vec<String>> {
@@ -464,7 +796,8 @@ impl Repository {
         if let Some(path) = self.conflicts()?.first() {
             bail!("Resolve the conflict in {path} first");
         }
-        self.git(&["commit", "--quiet", "-m", MERGED])?;
+        // Git prepared the message when the merge began.
+        self.git(&["commit", "--quiet", "--no-edit", "--cleanup=strip"])?;
         Ok(())
     }
 
@@ -483,6 +816,142 @@ impl Repository {
         let branch = self.branch()?;
         self.git(&["push", "--quiet", "--set-upstream", "origin", &branch])?;
         Ok(update)
+    }
+}
+
+struct MergedPack {
+    manifest: Manifest,
+    lock: Lock,
+    conflicts: Vec<PackConflict>,
+}
+
+impl MergedPack {
+    fn new(
+        [base, ours, theirs]: [Manifest; 3],
+        [lock_base, lock_ours, lock_theirs]: [Lock; 3],
+        choices: &BTreeMap<String, bool>,
+    ) -> Self {
+        let mut conflicts = Vec::new();
+        // A mod is settled in both files at once, for them to stay consistent.
+        let (mods, mut keys) = pack::merge_choosing(&base.mods, &ours.mods, &theirs.mods, choices);
+        let (files, others) = pack::merge_choosing(
+            &lock_base.files,
+            &lock_ours.files,
+            &lock_theirs.files,
+            choices,
+        );
+        keys.extend(others);
+        for key in keys.into_iter().collect::<BTreeSet<String>>() {
+            let side = |manifest: &Manifest, lock: &Lock| {
+                let before = (base.mods.get(&key), lock_base.files.get(&key));
+                describe_mod(before, (manifest.mods.get(&key), lock.files.get(&key)))
+            };
+            let entry = [&ours, &theirs, &base]
+                .into_iter()
+                .find_map(|manifest| manifest.mods.get(&key));
+            conflicts.push(PackConflict {
+                name: entry.map_or_else(|| key.clone(), |entry| entry.name.clone()),
+                mine: side(&ours, &lock_ours),
+                theirs: side(&theirs, &lock_theirs),
+                key,
+            });
+        }
+
+        let mut choose = |name: &str, label: &str, values: [&str; 3]| -> bool {
+            let [base, mine, other] = values;
+            let key = format!("{SETTING}{name}");
+            if other == base || other == mine {
+                return true;
+            }
+            if mine == base {
+                return false;
+            }
+            choices.get(&key).copied().unwrap_or_else(|| {
+                conflicts.push(PackConflict {
+                    key,
+                    name: label.to_owned(),
+                    mine: format!("set it to {mine}"),
+                    theirs: format!("set it to {other}"),
+                });
+                true
+            })
+        };
+        let mut manifest = ours.clone();
+        macro_rules! setting {
+            ($field:ident, $label:literal) => {{
+                let values = [&base, &ours, &theirs].map(|side| side.$field.to_string());
+                let values = [&values[0], &values[1], &values[2]].map(String::as_str);
+                if !choose(stringify!($field), $label, values) {
+                    manifest.$field = theirs.$field.clone();
+                }
+            }};
+        }
+        setting!(name, "Name of the pack");
+        setting!(version, "Version of the pack");
+        setting!(minecraft, "Minecraft version");
+        setting!(loader, "Mod loader");
+        setting!(loader_version, "Mod loader version");
+        setting!(memory, "Memory");
+
+        let notes: BTreeMap<String, bool> = choices
+            .iter()
+            .filter_map(|(key, mine)| Some((key.strip_prefix(NOTE)?.to_owned(), *mine)))
+            .collect();
+        let (merged, left) = pack::merge_choosing(&base.notes, &ours.notes, &theirs.notes, &notes);
+        for path in left.into_iter().collect::<BTreeSet<String>>() {
+            let side = |manifest: &Manifest| match manifest.notes.get(&path) {
+                Some(note) => format!("wrote \"{note}\""),
+                None => "removed it".to_owned(),
+            };
+            conflicts.push(PackConflict {
+                key: format!("{NOTE}{path}"),
+                name: format!("Note about {path}"),
+                mine: side(&ours),
+                theirs: side(&theirs),
+            });
+        }
+        manifest.notes = merged;
+        manifest.mods = mods;
+        Self {
+            manifest,
+            lock: Lock { files, ..lock_ours },
+            conflicts,
+        }
+    }
+}
+
+type ModState<'a> = (Option<&'a pack::Entry>, Option<&'a pack::File>);
+
+/// What one side did to a mod, as the end of a sentence.
+fn describe_mod(before: ModState, after: ModState) -> String {
+    let file = |state: ModState| state.1.map(|file| file.file_name().to_owned());
+    match (before.0, after.0) {
+        (Some(_), None) => "removed it".into(),
+        (None, None) => "did not add it".into(),
+        (None, Some(_)) => format!("added {}", file(after).unwrap_or_default()),
+        (Some(old), Some(new)) => {
+            let mut changes = Vec::new();
+            if file(before) != file(after) || before.1 != after.1 {
+                changes.push(format!("changed it to {}", file(after).unwrap_or_default()));
+            }
+            if old.disabled != new.disabled {
+                let state = if new.disabled { "disabled" } else { "enabled" };
+                changes.push(format!("{state} it"));
+            }
+            if old.note != new.note {
+                changes.push(match &new.note {
+                    Some(note) => format!("noted \"{note}\""),
+                    None => "removed its note".into(),
+                });
+            }
+            if old.name != new.name {
+                changes.push(format!("renamed it {}", new.name));
+            }
+            if changes.is_empty() {
+                changes.push("did not change it".into());
+            }
+            changes.join(" and ")
+        }
     }
 }
 
@@ -511,6 +980,7 @@ fn merge_manifests(base: &Manifest, ours: &Manifest, theirs: &Manifest) -> Optio
         memory: value(&base.memory, &ours.memory, &theirs.memory)?,
         origin: value(&base.origin, &ours.origin, &theirs.origin)?,
         mods: pack::merge(&base.mods, &ours.mods, &theirs.mods).ok()?,
+        notes: pack::merge(&base.notes, &ours.notes, &theirs.notes).ok()?,
     })
 }
 

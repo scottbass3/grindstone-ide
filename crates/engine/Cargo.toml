@@ -15,6 +15,8 @@ grindstone-kube-types = { path = "../kube-types" }
 json5 = "0.4"
 keyring = { version = "3", features = ["apple-native", "crypto-rust", "sync-secret-service", "windows-native"] }
 libc.workspace = true
+memchr = "2"
+notify = "9"
 rayon = "1"
 serde.workspace = true
 serde_json.workspace = true

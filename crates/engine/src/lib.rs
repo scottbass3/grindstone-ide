@@ -1,12 +1,16 @@
 //! Everything Grindstone IDE does, without its interface.
 
+pub mod bisect;
 pub mod crash;
 pub mod curseforge;
+pub mod defaults;
 pub mod edit;
 pub mod git;
 pub mod http;
 pub mod import;
+pub mod index;
 pub mod jar;
+pub mod lab;
 pub mod log;
 pub mod modrinth;
 pub mod mods;
@@ -15,15 +19,28 @@ pub mod paths;
 pub mod prism;
 pub mod problems;
 pub mod project;
+pub mod reload;
 pub mod run;
 pub mod scripts;
 pub mod store;
+pub mod summary;
 pub mod sync;
+pub mod trial;
 pub mod typescript;
 pub mod version;
+pub mod watch;
+pub mod world;
 pub mod wrapper;
 
 /// Work done so far and in total, with what is being done.
 pub type Progress<'a> = &'a (dyn Fn(usize, usize, &str) + Sync);
 
 pub fn silent(_: usize, _: usize, _: &str) {}
+
+/// The allocator would otherwise keep hundreds of megabytes after reading every jar.
+fn release_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}

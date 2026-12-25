@@ -75,7 +75,14 @@ impl Instance {
                 instance
             }
             None => {
-                let id = prism.create(&project.manifest, &project.root)?;
+                let id = match &project.local.trial {
+                    Some(branch) => prism.create_named(
+                        &project.manifest,
+                        &project.root,
+                        &format!("Grindstone, {branch}"),
+                    )?,
+                    None => prism.create(&project.manifest, &project.root)?,
+                };
                 project.local.instance = Some(id.clone());
                 project.save_local()?;
                 let folder = prism.instance(&id)?;
@@ -115,6 +122,8 @@ pub struct Follower {
     log: PathBuf,
     /// Prism, until the game starts.
     launcher: Option<Launcher>,
+    /// Prism after the game started, when this program started it.
+    prism: Option<Child>,
     output: Tail,
     errors: Tail,
     parser: Parser,
@@ -129,6 +138,8 @@ struct Launcher {
     process: Child,
     before: Option<Value>,
     handover: Option<Instant>,
+    /// To ask once more: a Prism that was closing forgets what it is asked.
+    again: Option<Box<dyn Fn() -> Result<Child> + Send>>,
 }
 
 impl Follower {
@@ -138,11 +149,13 @@ impl Follower {
         }
         let before = Run::of(&instance.folder).events().first().cloned();
         let process = prism.launch(&instance.id, extra)?;
+        let (root, id, options) = (prism.root.clone(), instance.id.clone(), extra.to_vec());
         let mut follower = Self::attach(prism, instance);
         follower.launcher = Some(Launcher {
             process,
             before,
             handover: None,
+            again: Some(Box::new(move || Prism::open(&root)?.launch(&id, &options))),
         });
         Ok(follower)
     }
@@ -152,6 +165,7 @@ impl Follower {
         Self {
             log: prism.log(),
             launcher: None,
+            prism: None,
             output: Tail::new(run.folder.join("output.log")),
             errors: Tail::new(run.folder.join("errors.log")),
             parser: Parser::default(),
@@ -161,6 +175,22 @@ impl Follower {
             last_seen: Instant::now(),
             ended: false,
             instance: instance.folder.clone(),
+        }
+    }
+
+    /// Whether Java was started, and not only Prism.
+    pub fn has_started(&self) -> bool {
+        self.started.is_some() && self.launcher.is_none()
+    }
+
+    /// Waits for Prism to close after the game, for it to accept another launch.
+    pub fn wait_for_prism(&mut self, limit: Duration) {
+        let start = Instant::now();
+        while let Some(prism) = &mut self.prism
+            && matches!(prism.try_wait(), Ok(None))
+            && start.elapsed() < limit
+        {
+            sleep(Duration::from_millis(100));
         }
     }
 
@@ -245,7 +275,7 @@ impl Follower {
         let failure = if !reported.is_empty() && reported.first() != launcher.before.as_ref() {
             if reported[0]["event"] == "started" {
                 self.started = reported.into_iter().next();
-                self.launcher = None;
+                self.prism = self.launcher.take().map(|launcher| launcher.process);
                 self.last_seen = Instant::now();
                 events.push(Event::Stage("Java started".into()));
                 return true;
@@ -253,6 +283,11 @@ impl Follower {
             format!("The game could not start: {}", reported[0]["reason"])
         } else if let Some(since) = launcher.handover {
             if since.elapsed() < HANDOVER {
+                return false;
+            }
+            if let Some(Ok(process)) = launcher.again.take().map(|launch| launch()) {
+                launcher.process = process;
+                launcher.handover = None;
                 return false;
             }
             format!(
@@ -330,6 +365,20 @@ pub fn stop(instance: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+/// Ends the game at once. Its world is not saved.
+#[cfg(unix)]
+pub fn kill(instance: &Path) {
+    let Ok(instance) = instance.canonicalize() else {
+        return;
+    };
+    for program in programs_of(&instance) {
+        unsafe { libc::kill(program, libc::SIGKILL) };
+    }
+}
+
+#[cfg(not(unix))]
+pub fn kill(_: &Path) {}
 
 #[cfg(unix)]
 fn parent(pid: libc::pid_t) -> Option<libc::pid_t> {

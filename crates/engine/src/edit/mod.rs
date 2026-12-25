@@ -1,6 +1,7 @@
 //! Reading and changing config files without losing comments or formatting.
 
 mod comments;
+mod ignored;
 mod json5;
 mod merge;
 mod toml;
@@ -9,6 +10,7 @@ mod values;
 use anyhow::Result;
 use serde_json::Value;
 
+pub use ignored::{Ignored, changed_keys, join_key, split_key};
 pub use merge::merge;
 pub use values::{Content, Values, invalid, read, same};
 

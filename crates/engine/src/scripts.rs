@@ -28,11 +28,7 @@ pub fn generate_types(project: &Project, prism: &Path, game: &Path) -> Result<Re
         &project.manifest.loader_version,
         &project.content().join(".probe"),
     )?;
-    // The allocator would otherwise keep hundreds of megabytes.
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    unsafe {
-        libc::malloc_trim(0);
-    }
+    crate::release_memory();
     configure(project)?;
     Ok(report)
 }

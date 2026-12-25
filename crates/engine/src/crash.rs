@@ -12,6 +12,8 @@ pub struct Report {
     pub description: String,
     /// The exception, then its causes.
     pub causes: Vec<String>,
+    /// Code where the last cause happened.
+    pub place: String,
     /// Most likely first.
     pub suspects: Vec<Suspect>,
     pub file: Option<PathBuf>,
@@ -98,6 +100,7 @@ pub fn read(text: &str) -> Report {
     // The closer to the error, the more a frame counts.
     let mut depth = 0;
     let mut waiting_exception = false;
+    let mut waiting_place = false;
     for line in text[..end].lines() {
         let trimmed = line.trim();
         if let Some(description) = trimmed.strip_prefix("Description:") {
@@ -134,6 +137,9 @@ pub fn read(text: &str) -> Report {
             depth += 1;
             let weight = 12u32.saturating_sub(depth).max(1);
             let place = frame.split('(').next().unwrap_or(frame);
+            if std::mem::take(&mut waiting_place) {
+                report.place = place.rsplit('/').next().unwrap_or(place).to_owned();
+            }
             if let Some(module) = place.split("TRANSFORMER/").nth(1)
                 && let Some((id, _)) = module.split_once('@')
             {
@@ -169,6 +175,7 @@ pub fn read(text: &str) -> Report {
                 .trim_start_matches([' ', ':', '0', '1', '2', '3']);
             if !report.causes.iter().any(|known| known == cause) {
                 report.causes.push(cause.to_owned());
+                waiting_place = true;
             }
             waiting_exception = false;
         } else if in_stack && !trimmed.starts_with("...") {
@@ -225,6 +232,10 @@ java.lang.NullPointerException: x
 ",
         );
         assert_eq!(report.causes, ["java.lang.NullPointerException: x"]);
+        assert_eq!(
+            report.place,
+            "net.minecraft.client.Minecraft.handler$cin000$sodium$postInit"
+        );
         assert_eq!(report.suspects[0].id, "sodium");
     }
 }

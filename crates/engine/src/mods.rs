@@ -445,6 +445,19 @@ pub fn set_disabled(project: &mut Project, key: &str, disabled: bool) -> Result<
     project.save()
 }
 
+/// Remembers a decision about a mod, or about a file of the project. Empty to forget it.
+pub fn set_note(project: &mut Project, target: &str, text: &str) -> Result<()> {
+    let text = Some(text.trim().to_owned()).filter(|text| !text.is_empty());
+    if let Some(entry) = project.manifest.mods.get_mut(target) {
+        entry.note = text;
+    } else if let Some(text) = text {
+        project.manifest.notes.insert(target.to_owned(), text);
+    } else {
+        project.manifest.notes.remove(target);
+    }
+    project.save()
+}
+
 /// Enabled mods that stop working without this one.
 pub fn dependents(project: &Project, jars: &HashMap<String, Arc<Jar>>, key: &str) -> Vec<String> {
     let loader = project.manifest.loader;

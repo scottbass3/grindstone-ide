@@ -57,6 +57,9 @@ pub struct Manifest {
     pub origin: Option<String>,
     #[serde(default)]
     pub mods: BTreeMap<String, Entry>,
+    /// Decisions to remember about files, by path in the project.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub notes: BTreeMap<String, String>,
 }
 
 /// A mod, a resource pack or a shader pack.
@@ -160,7 +163,8 @@ impl Manifest {
     }
 }
 
-fn updated(old: &str, new: &str) -> Option<String> {
+/// Brings the text up to date, and keeps its comments.
+pub(crate) fn updated(old: &str, new: &str) -> Option<String> {
     let mut document: toml_edit::DocumentMut = old.parse().ok()?;
     let new: toml_edit::DocumentMut = new.parse().ok()?;
     update(document.as_table_mut(), new.as_table());
@@ -231,10 +235,37 @@ pub fn merge<T: Clone + PartialEq>(
     ours: &BTreeMap<String, T>,
     theirs: &BTreeMap<String, T>,
 ) -> Result<BTreeMap<String, T>, Vec<String>> {
+    let (merged, conflicts) = merge_choosing(base, ours, theirs, &BTreeMap::new());
+    if conflicts.is_empty() {
+        Ok(merged)
+    } else {
+        Err(conflicts)
+    }
+}
+
+/// Like `merge`, with the side to keep for some entries: `true` for ours. Also lists the
+/// conflicts left, where ours is kept meanwhile.
+pub fn merge_choosing<T: Clone + PartialEq>(
+    base: &BTreeMap<String, T>,
+    ours: &BTreeMap<String, T>,
+    theirs: &BTreeMap<String, T>,
+    choices: &BTreeMap<String, bool>,
+) -> (BTreeMap<String, T>, Vec<String>) {
     let mut merged = ours.clone();
     let mut conflicts = Vec::new();
-    for key in base.keys().chain(theirs.keys()) {
+    for key in base.keys().chain(theirs.keys()).chain(ours.keys()) {
         let (base, ours, theirs) = (base.get(key), ours.get(key), theirs.get(key));
+        match choices.get(key) {
+            Some(true) => continue,
+            Some(false) => {
+                match theirs {
+                    Some(value) => merged.insert(key.clone(), value.clone()),
+                    None => merged.remove(key),
+                };
+                continue;
+            }
+            None => {}
+        }
         if theirs == base || theirs == ours {
             continue;
         }
@@ -249,11 +280,7 @@ pub fn merge<T: Clone + PartialEq>(
             None => merged.remove(key),
         };
     }
-    if conflicts.is_empty() {
-        Ok(merged)
-    } else {
-        Err(conflicts)
-    }
+    (merged, conflicts)
 }
 
 /// Lowercase letters, digits and dashes.

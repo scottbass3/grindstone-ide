@@ -141,6 +141,15 @@ impl Prism {
 
     /// Creates an empty instance for a project and returns its ID.
     pub fn create(&self, manifest: &Manifest, project: &Path) -> Result<String> {
+        self.create_named(manifest, project, "Grindstone")
+    }
+
+    pub(crate) fn create_named(
+        &self,
+        manifest: &Manifest,
+        project: &Path,
+        purpose: &str,
+    ) -> Result<String> {
         let base: String = manifest
             .name
             .chars()
@@ -152,7 +161,7 @@ impl Prism {
                 }
             })
             .collect();
-        let base = format!("{} (Grindstone)", base.trim());
+        let base = format!("{} ({purpose})", base.trim());
         let id = std::iter::once(base.clone())
             .chain((2..).map(|number| format!("{base} {number}")))
             .find(|id| !self.instances_folder().join(id).exists())

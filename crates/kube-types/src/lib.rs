@@ -1,5 +1,6 @@
 //! KubeJS types generated from a pack's jars, in the layout of ProbeJS.
 
+pub mod catalog;
 mod classes;
 mod data;
 mod emit;
@@ -63,6 +64,26 @@ fn component_libraries(prism: &Path, uid: &str, version: &str) -> Result<Vec<Pat
         .collect())
 }
 
+/// The game itself: its classes, then its assets and data.
+fn vanilla_jars(prism: &Path, minecraft: &str) -> Vec<PathBuf> {
+    let libraries = prism.join("libraries");
+    let mut paths = Vec::new();
+    for folder in list(&libraries.join("net/minecraft/client")) {
+        let name = folder.file_name().unwrap().to_string_lossy().into_owned();
+        if name.starts_with(&format!("{minecraft}-")) {
+            paths.push(folder.join(format!("client-{name}-srg.jar")));
+            paths.push(folder.join(format!("client-{name}-extra.jar")));
+        }
+    }
+    if paths.is_empty() {
+        paths.push(libraries.join(format!(
+            "com/mojang/minecraft/{minecraft}/minecraft-{minecraft}-client.jar"
+        )));
+    }
+    paths.retain(|path| path.exists());
+    paths
+}
+
 fn game_jars(prism: &Path, mods: &Path, minecraft: &str, neoforge: &str) -> Result<Vec<PathBuf>> {
     let libraries = prism.join("libraries");
     let patched = libraries.join(format!("net/neoforged/neoforge/{neoforge}"));
@@ -73,13 +94,7 @@ fn game_jars(prism: &Path, mods: &Path, minecraft: &str, neoforge: &str) -> Resu
     if !paths[0].exists() {
         bail!("launch the pack once first: NeoForge prepares the game's classes on first launch");
     }
-    for folder in list(&libraries.join("net/minecraft/client")) {
-        let name = folder.file_name().unwrap().to_string_lossy().into_owned();
-        if name.starts_with(&format!("{minecraft}-")) {
-            paths.push(folder.join(format!("client-{name}-srg.jar")));
-            paths.push(folder.join(format!("client-{name}-extra.jar")));
-        }
-    }
+    paths.extend(vanilla_jars(prism, minecraft));
     // Fabric mods remapped by Sinytra Connector come before their originals.
     paths.extend(jars_in(&mods.join(".connector")));
     paths.extend(jars_in(mods));

@@ -1,6 +1,7 @@
 //! A modpack project: a folder tracked by git, from which the instance is built.
 
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -10,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use crate::{
+    edit::Ignored,
     pack::{File, Lock, Manifest},
     paths,
     store::Store,
@@ -17,7 +19,7 @@ use crate::{
 
 pub const MANIFEST: &str = "pack.toml";
 pub const LOCK: &str = "pack.lock";
-const RULES: &str = "rules.toml";
+pub const RULES: &str = "rules.toml";
 
 #[derive(Clone)]
 pub struct Project {
@@ -34,7 +36,14 @@ pub struct Project {
 pub struct Rules {
     /// Exact paths, folders ending with `/`, or names with one `*`.
     pub ignored: Vec<String>,
+    /// Keys that change on their own, by file: `section.key`, a whole section, or `"*"`
+    /// for any name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub keys: BTreeMap<String, Vec<String>>,
 }
+
+/// Hold a secret of this computer, or only make sense on it.
+const PERSONAL: &[&str] = &["kubejs/config/web_server.json"];
 
 /// State of this computer, ignored by git.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -42,29 +51,59 @@ pub struct Rules {
 pub struct Local {
     pub prism: Option<PathBuf>,
     pub instance: Option<String>,
+    /// Branch that this copy of the project was made to try.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trial: Option<String>,
+}
+
+fn matches(rule: &str, path: &str) -> bool {
+    if rule.ends_with('/') {
+        return path.starts_with(rule);
+    }
+    // Without a folder, a rule applies to file names anywhere.
+    let target = if rule.contains('/') {
+        path
+    } else {
+        path.rsplit('/').next().unwrap_or(path)
+    };
+    match rule.split_once('*') {
+        Some((start, end)) => {
+            target.len() >= start.len() + end.len()
+                && target.starts_with(start)
+                && target.ends_with(end)
+        }
+        None => target == rule,
+    }
+}
+
+pub fn is_personal(path: &str) -> bool {
+    PERSONAL.contains(&path)
 }
 
 impl Rules {
     pub fn ignores(&self, path: &str) -> bool {
-        self.ignored.iter().any(|rule| {
-            if rule.ends_with('/') {
-                return path.starts_with(rule.as_str());
-            }
-            // Without a folder, a rule applies to file names anywhere.
-            let target = if rule.contains('/') {
-                path
-            } else {
-                path.rsplit('/').next().unwrap_or(path)
-            };
-            match rule.split_once('*') {
-                Some((start, end)) => {
-                    target.len() >= start.len() + end.len()
-                        && target.starts_with(start)
-                        && target.ends_with(end)
-                }
-                None => target == rule,
-            }
-        })
+        is_personal(path) || self.ignored.iter().any(|rule| matches(rule, path))
+    }
+
+    /// What to leave out of a file that the project and the instance share.
+    pub fn within(&self, path: &str) -> Ignored {
+        let keys = self
+            .keys
+            .iter()
+            .filter(|(rule, _)| matches(rule, path))
+            .flat_map(|(_, keys)| keys);
+        Ignored::new(self.ignores(path), keys)
+    }
+
+    /// Whether something new was added.
+    pub fn ignore_key(&mut self, path: &str, key: &str) -> bool {
+        let keys = self.keys.entry(path.to_owned()).or_default();
+        let is_new = !keys.iter().any(|known| known == key);
+        if is_new {
+            keys.push(key.to_owned());
+            keys.sort();
+        }
+        is_new
     }
 }
 
@@ -139,9 +178,14 @@ impl Project {
     }
 
     pub fn save_rules(&self) -> Result<()> {
-        let header = "# Files the game writes on its own, left out of the project.\n";
-        let text = format!("{header}{}", toml::to_string_pretty(&self.rules)?);
-        paths::write(&self.root.join(RULES), text)
+        let header = "# Files and keys the game writes on its own, left out of the project.\n";
+        let path = self.root.join(RULES);
+        let fresh = toml::to_string_pretty(&self.rules)?;
+        let text = fs::read_to_string(&path)
+            .ok()
+            .and_then(|old| crate::pack::updated(&old, &fresh))
+            .unwrap_or_else(|| format!("{header}{fresh}"));
+        paths::write(&path, text)
     }
 
     pub fn save_local(&self) -> Result<()> {
@@ -209,6 +253,7 @@ mod tests {
             ignored: ["*.bak", "config/jei/world/", "config/a.json"]
                 .map(str::to_owned)
                 .into(),
+            ..Rules::default()
         };
         for path in [
             "config/x/b.toml.bak",

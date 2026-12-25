@@ -3,12 +3,13 @@
 use std::{
     collections::HashMap,
     fs,
-    io::{Cursor, Read, Seek},
+    io::{BufReader, Cursor, Read, Seek},
     path::Path,
     sync::{Arc, Mutex},
 };
 
 use anyhow::{Context as _, Result};
+use memchr::memmem;
 use rayon::prelude::*;
 use serde_json::Value;
 use zip::ZipArchive;
@@ -130,10 +131,11 @@ fn neoforge(data: &[u8], manifest: &[u8]) -> Option<Vec<Mod>> {
         .unwrap_or_default()
         .trim();
     let mods = file.get("mods")?.as_array()?;
+    let language = text(&toml::Value::Table(file.clone()), "modLoader");
     let read = |value: &toml::Value| {
         let id = text(value, "modId");
         let version = text(value, "version").replace("${file.jarVersion}", jar_version);
-        let dependencies = file
+        let mut dependencies: Vec<Dependency> = file
             .get("dependencies")
             .and_then(|all| all.get(&id))
             .and_then(toml::Value::as_array)
@@ -153,6 +155,18 @@ fn neoforge(data: &[u8], manifest: &[u8]) -> Option<Vec<Mod>> {
                 }
             })
             .collect();
+        // Mods written in another language than Java need the mod that runs it.
+        if !matches!(
+            language.as_str(),
+            "" | "javafml" | "lowcodefml" | "minecraft"
+        ) && !dependencies.iter().any(|known| known.id == language)
+        {
+            dependencies.push(Dependency {
+                id: language.clone(),
+                range: String::new(),
+                kind: Kind::Required,
+            });
+        }
         let name = text(value, "displayName");
         Mod {
             name: if name.is_empty() { id.clone() } else { name },
@@ -233,4 +247,50 @@ impl Inspector {
             .filter_map(|(hash, _)| Some((hash.clone(), known.get(&hash)?.clone())))
             .collect()
     }
+}
+
+/// Reads the entries of a jar and of those inside it, until one is accepted.
+fn any_entry(
+    input: impl Read + Seek,
+    wanted: &mut dyn FnMut(&str, &mut dyn Read) -> Result<bool>,
+) -> Result<bool> {
+    let mut archive = ZipArchive::new(input)?;
+    for at in 0..archive.len() {
+        let mut entry = archive.by_index(at)?;
+        let name = entry.name().to_owned();
+        if name.ends_with(".jar") {
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes)?;
+            if any_entry(Cursor::new(bytes), wanted).unwrap_or(false) {
+                return Ok(true);
+            }
+        } else if wanted(&name, &mut entry)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a jar contains a class, written `a/b/C`.
+pub fn has_class(path: &Path, class: &str) -> bool {
+    let file = format!("{class}.class");
+    let found = |input| any_entry(input, &mut |name, _| Ok(name == file));
+    fs::File::open(path).is_ok_and(|input| found(BufReader::new(input)).unwrap_or(false))
+}
+
+/// Whether the code or the mixins of a jar name a class, written `a/b/C`.
+pub fn names_class(path: &Path, class: &str) -> bool {
+    let dotted = class.replace('/', ".");
+    let (slashes, dots) = (memmem::Finder::new(class), memmem::Finder::new(&dotted));
+    let mut bytes = Vec::new();
+    let mut names = |name: &str, entry: &mut dyn Read| {
+        if !name.ends_with(".class") && !name.ends_with(".json") {
+            return Ok(false);
+        }
+        bytes.clear();
+        entry.read_to_end(&mut bytes)?;
+        Ok(slashes.find(&bytes).is_some() || dots.find(&bytes).is_some())
+    };
+    fs::File::open(path)
+        .is_ok_and(|input| any_entry(BufReader::new(input), &mut names).unwrap_or(false))
 }
