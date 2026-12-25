@@ -134,7 +134,7 @@ The interface shows whether a piece of data comes from the game or from static a
 
 - **Console**: live logs, filterable by level and by mod.
 - **Crash analysis**: reading the report, suspect mods ranked with the clues pointing to them, links to the files involved.
-- **Finding the culprit by bisection**: automatically disabling halves of the mod list, respecting dependencies, until the faulty mod or mods are isolated.
+- **Finding the culprit by bisection**: automatically disabling halves of the mod list, respecting dependencies, until the faulty mod or mods are isolated. Each launch happens in a throwaway instance. When the game crashes for another reason, the launch proves nothing: the search looks for a dependency that was not declared, or tries other mods.
 - **Problems panel**:
   - missing or incompatible dependencies, duplicate mods;
   - invalid syntax, unknown references;
@@ -707,6 +707,44 @@ Not tried yet:
 Default config reference, ignored sections, then live synchronization. Hot reload, index and navigation, finding the culprit by bisection.
 
 For teams: readable summary of changes, pack-aware merging, testing a branch in a separate instance, notes.
+
+#### Step 2 results (December 2026)
+
+Tried on Linux with the same copy of Breizh Craft (NeoForge 1.21.1, 416 mods and packs), without an account. The teammate was a second copy of the project on the same computer.
+
+| Checked | Result |
+|---|---|
+| Default configs | Two launches, 3 min 30 and 7 min, the second into a small test world. Of the 1044 files of the pack that could be compared, **801 are exactly what the mods write**, 71 were customized and 172 come from no mod of the pack: made by the author, or left by a mod that is gone |
+| Removing the defaults | The 801 files leave the project in two clicks. The pack still starts and opens a world without them |
+| Values that change on their own | 7 found by comparing the two launches, ignored in one click |
+| Hot reload | With a world open, a script added to the project was read by the game 3 to 5 s later, and its recipe was active after about 10 s. A mistake in the script comes back to the list of problems, with its file and line |
+| Search | Items and recipes of the 416 jars read in about 2 s. An item's page gives its mod, its recipes, its tags and the lines of the project that name it |
+| Finding a culprit | A mod made to break the start was hidden among 410 others. It was found in 14 launches and 18 minutes, without a question. On the way, the search discovered that a mod needs Sodium without declaring it, and kept them together |
+| Same mod changed by both | Shown mod by mod, in words, with every other change already combined. The checks run after the merge reported that a mod the teammate disabled was needed by another |
+| Branch of a teammate | Compared in words, opened in another window, then brought in |
+| Changes shared by a teammate | Announced in the title bar, and on the open file with their author |
+| Memory, development build | About 250 MB with the project open, TypeScript aside. Nothing is used while idle |
+
+What it taught:
+
+- **Undeclared dependencies**: some mods use the code of another without saying so. A naive bisection would then follow the wrong crash. The missing class named by the crash now tells which mods to keep together.
+- **Hidden game window**: NeoForge's loading window stops the game with a question when it is not visible, for example on another workspace. It is turned off while searching for a culprit.
+- **KubeJS answers before reloading**: a request accepted says nothing about the scripts. The end of the reload and its errors are read from the console of the game.
+- **Prism Launcher** forgets a launch requested while it is closing. The IDE waits for it, and asks a second time.
+- **First launch screens**: without the configs of the pack, some mods ask a question before a world opens. The IDE says so, but the user has to answer.
+- **Values that changed between two launches** are only suggestions: one of them was the answer to such a question.
+
+Not tried yet:
+
+- sharing through a real server, such as a private GitHub repository. The automatic look at the team's changes was only tried with a local one;
+- finding a culprit when a world opens, or by looking in the game; and a problem caused by two real mods together, only simulated in tests;
+- reloading client scripts, and generating the default configs from the application rather than from the command line;
+- downloading mods, Fabric, Windows and macOS, as after step 1.
+
+Limits:
+
+- recipes are those of the mods, before scripts change them. Exporting them from the running game, as planned in §3.3, is not done;
+- hot reload covers the server and client scripts and data of KubeJS. Assets need F3 + T, and startup scripts a new launch.
 
 ### Step 3: publishing
 

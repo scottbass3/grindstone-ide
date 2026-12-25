@@ -2,7 +2,7 @@
 
 An IDE for developing Minecraft modpacks, alone or as a team: mods, configs, datapacks and KubeJS scripts in one place, versioned with git and tried in the game with one button.
 
-It supports NeoForge and Fabric from Minecraft 1.21 onwards. This is an early version: see [what has not been tried yet](docs/design.md#step-1-results-december-2026).
+It supports NeoForge and Fabric from Minecraft 1.21 onwards. This is an early version: see [what has not been tried yet](docs/design.md#step-2-results-december-2026).
 
 ## What it does
 
@@ -10,8 +10,14 @@ It supports NeoForge and Fabric from Minecraft 1.21 onwards. This is an early ve
 - **Edit** configs and scripts, with errors and completion for KubeJS generated from the mods of the pack.
 - **Manage mods**: search on Modrinth and CurseForge, add, update, disable, remove.
 - **Launch** the pack in its own test instance, follow the console, and see which mods a crash involves.
-- **Choose** what to keep from the files the game changed.
-- **Share**: save versions, get those of the team, settle conflicts. A teammate gets the same pack from the address of the repository.
+- **Change it while it runs**: saved files reach the instance at once, and KubeJS reads server scripts again by itself.
+- **Search** files, mods, items, recipes and text together. The page of an item tells which mod adds it, what makes it, what uses it, and where your files name it.
+- **Find the culprit** of a crash or a bug: the game is launched with fewer and fewer mods, in a throwaway instance.
+- **Sort the configs**: those you customized, those that are exactly what the mods write, and those left by a mod that is gone.
+- **Choose** what to keep from the files the game changed, and never see again the values it changes on its own.
+- **Share**: save versions, get those of the team, and read what changed in plain words. When two people change the same mod, choose mod by mod.
+- **Try a branch** in another window, with its own instance.
+- **Leave notes** on a mod or a file, for you and the team.
 
 ## Building
 
@@ -35,7 +41,7 @@ Mods that are only on CurseForge need your own API key, from [console.curseforge
 |---|---|
 | `pack.toml` | Name, versions and mods of the pack |
 | `pack.lock` | Exact file of each mod, with its hashes and where to download it |
-| `rules.toml` | Files that never belong to the project |
+| `rules.toml` | Files and values that never belong to the project |
 | `content/` | Configs, scripts, datapacks and other files of the pack |
 | `.ide/` | State of this computer, not shared |
 
