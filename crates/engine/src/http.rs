@@ -24,6 +24,8 @@ const FILE_HOSTS: &[&str] = &[
     "registry.npmjs.org",
     "maven.neoforged.net",
     "maven.fabricmc.net",
+    "maven.minecraftforge.net",
+    "maven.quiltmc.org",
 ];
 
 fn describe(error: ureq::Error) -> anyhow::Error {
@@ -113,19 +115,39 @@ pub fn upload<T: DeserializeOwned>(
         readers = text(Box::new(readers.chain(file)), "\r\n".into());
     }
     readers = text(readers, format!("--{boundary}--\r\n"));
-    let total = length + sizes;
+    let kind = format!("multipart/form-data; boundary={boundary}");
+    send(url, headers, &kind, readers, length + sizes, sent)
+}
+
+/// Sends one file as it is.
+pub fn send_file<T: DeserializeOwned>(
+    url: &str,
+    headers: &[(&str, &str)],
+    path: &std::path::Path,
+    sent: impl Fn(u64, u64),
+) -> Result<T> {
+    let file = std::fs::File::open(path)?;
+    let total = file.metadata()?.len();
+    let kind = "application/octet-stream";
+    send(url, headers, kind, file, total, sent)
+}
+
+fn send<T: DeserializeOwned>(
+    url: &str,
+    headers: &[(&str, &str)],
+    kind: &str,
+    input: impl Read,
+    total: u64,
+    sent: impl Fn(u64, u64),
+) -> Result<T> {
     let mut body = Counted {
-        inner: readers,
+        inner: input,
         done: 0,
         report: |done| sent(done, total),
     };
-
     let mut request = AGENT
         .post(url)
-        .header(
-            "Content-Type",
-            format!("multipart/form-data; boundary={boundary}"),
-        )
+        .header("Content-Type", kind)
         .header("Content-Length", total.to_string());
     for (name, value) in headers {
         request = request.header(*name, *value);
@@ -162,17 +184,105 @@ impl<R: Read, F: Fn(u64)> Read for Counted<R, F> {
     }
 }
 
+/// Hosts of the game, of Java and of the loaders.
+const GAME_HOSTS: &[&str] = &[
+    "piston-meta.mojang.com",
+    "piston-data.mojang.com",
+    "launchermeta.mojang.com",
+    "launcher.mojang.com",
+    "libraries.minecraft.net",
+    "resources.download.minecraft.net",
+    "maven.neoforged.net",
+    "maven.minecraftforge.net",
+    "maven.fabricmc.net",
+    "meta.fabricmc.net",
+    "maven.quiltmc.org",
+    "meta.quiltmc.org",
+];
+
+/// A file that the game needs, always from the servers of its makers.
+pub fn download_game(url: &str) -> Result<impl Read + use<>> {
+    if !host(url).is_some_and(|host| GAME_HOSTS.contains(&host)) {
+        bail!("the game is not downloaded from this address: {url}");
+    }
+    let response = AGENT.get(url).call().map_err(describe)?;
+    Ok(response.into_body().into_reader())
+}
+
 pub fn download(url: &str) -> Result<impl Read + use<>> {
     let host = url
         .strip_prefix("https://")
         .and_then(|rest| rest.split('/').next());
     // Tests answer from this computer.
     let test = std::env::var("GRINDSTONE_FILES").is_ok_and(|base| url.starts_with(&base));
-    if !test && !host.is_some_and(|host| FILE_HOSTS.contains(&host)) {
+    // Anything else of GitHub can change without notice.
+    let release = host == Some("github.com") && url.contains("/releases/download/");
+    if !test && !release && !host.is_some_and(|host| FILE_HOSTS.contains(&host)) {
         bail!("files are not downloaded from this address: {url}");
     }
     let response = AGENT.get(url).call().map_err(describe)?;
     Ok(response.into_body().into_reader())
+}
+
+/// Host of an https address, without anything that could hide it.
+pub fn host(url: &str) -> Option<&str> {
+    if let Ok(base) = std::env::var("GRINDSTONE_FILES")
+        && url.starts_with(&base)
+    {
+        return Some("localhost");
+    }
+    let host = url
+        .strip_prefix("https://")?
+        .split(['/', '?', '#'])
+        .next()?;
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || ".-".contains(c);
+    (!host.is_empty() && host.chars().all(is_plain)).then_some(host)
+}
+
+pub enum Body {
+    Empty,
+    Text(String),
+    File(std::path::PathBuf),
+}
+
+/// A request for a plugin. Redirections are not followed: they could lead to a server that
+/// the user did not accept.
+pub fn exchange(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Body,
+) -> Result<(u16, String)> {
+    let mut request = ureq::http::Request::builder().method(method).uri(url);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .user_agent(USER_AGENT)
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_recv_response(Some(Duration::from_secs(300)))
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .allow_non_standard_methods(true)
+        .build()
+        .into();
+    let answer = match body {
+        Body::Empty => agent.run(request.body(())?),
+        Body::Text(text) => agent.run(request.body(text)?),
+        Body::File(path) => {
+            let file = std::fs::File::open(path)?;
+            let length = file.metadata()?.len();
+            agent.run(request.header("Content-Length", length).body(file)?)
+        }
+    };
+    let mut answer = answer.map_err(describe)?;
+    let status = answer.status().as_u16();
+    let text = answer
+        .body_mut()
+        .with_config()
+        .limit(16 << 20)
+        .read_to_string()?;
+    Ok((status, text))
 }
 
 /// Encodes a value placed in a URL.

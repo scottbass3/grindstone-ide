@@ -11,9 +11,10 @@ use std::{
 };
 
 use grindstone_engine::{
-    changelog,
+    archive, changelog, compat, deploy,
     export::{self, Review},
     git::Repository,
+    github, import,
     jar::{Inspector, Jar},
     mods,
     pack::{CurseForge, Entry, File, Loader, Lock, Manifest, Modrinth, Side},
@@ -50,6 +51,13 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
         std::env::set_var("GRINDSTONE_HOME", home.path().join("data"));
         std::env::set_var("GRINDSTONE_MODRINTH", format!("{address}/v2"));
         std::env::set_var("GRINDSTONE_CURSEFORGE_UPLOAD", &address);
+        std::env::set_var("GRINDSTONE_CURSEFORGE", format!("{address}/cf"));
+        std::env::set_var("GRINDSTONE_GITHUB", format!("{address}/gh"));
+        std::env::set_var("GRINDSTONE_FILES", format!("{address}/files/"));
+        std::env::set_var("GRINDSTONE_KEYCHAIN", home.path().join("keychain"));
+        std::env::set_var("GRINDSTONE_SSH", fake_ssh(home.path()));
+        std::env::set_var("CURSEFORGE_API_KEY", "test-key");
+        std::env::set_var("GITHUB_TOKEN", "test-github");
         std::env::set_var("MODRINTH_TOKEN", "test-modrinth");
         std::env::set_var("CURSEFORGE_UPLOAD_TOKEN", "test-curseforge");
         std::env::set_var("GIT_CONFIG_GLOBAL", gitconfig);
@@ -61,12 +69,27 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
     }
 });
 
+/// Runs the command here, in a folder that stands for the home of the server.
+fn fake_ssh(home: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (script, server) = (home.join("ssh"), home.join("server"));
+    fs::create_dir_all(&server).unwrap();
+    let text = format!(
+        "#!/bin/sh\nfor last; do :; done\ncd {}\nexec sh -c \"$last\"\n",
+        server.display()
+    );
+    fs::write(&script, text).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
 /// Answers like Modrinth and CurseForge would.
 fn platforms() -> (String, Received) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let received = Received::default();
     let kept = received.clone();
+    let kept_address = address.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
@@ -85,6 +108,13 @@ fn platforms() -> (String, Received) {
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
             let path = head.split(' ').nth(1).unwrap().to_owned();
+            let own = kept_address.clone();
+            let remote = jar("remote", "MIT", None, None);
+            let sha1 = |bytes: &[u8]| -> String {
+                let digest = <sha1::Sha1 as sha1::Digest>::digest(bytes);
+                digest.iter().map(|byte| format!("{byte:02x}")).collect()
+            };
+            let text;
             let answer = match path.as_str() {
                 "/v2/project/my-pack" => {
                     r#"{"id": "AAAA", "slug": "my-pack", "title": "My pack", "description": "",
@@ -96,6 +126,67 @@ fn platforms() -> (String, Received) {
                         {"id": 3, "name": "Fabric"}]"#
                 }
                 "/api/projects/42/upload-file" => r#"{"id": 77}"#,
+                "/cf/mods/files" => {
+                    text = format!(
+                        r#"{{"data": [
+                            {{"id": 20, "modId": 10, "fileName": "remote.jar",
+                              "displayName": "", "fileDate": "", "releaseType": 1,
+                              "downloadUrl": "{own}/files/remote.jar",
+                              "hashes": [{{"value": "{}", "algo": 1}}]}},
+                            {{"id": 21, "modId": 11, "fileName": "closed.jar",
+                              "displayName": "", "fileDate": "", "releaseType": 1,
+                              "downloadUrl": null, "hashes": []}}]}}"#,
+                        sha1(&remote)
+                    );
+                    &text
+                }
+                "/cf/mods/10/files?gameVersion=1.21.1&modLoaderType=4&pageSize=50" => {
+                    text = format!(
+                        r#"{{"data": [{{"id": 22, "modId": 10, "fileName": "remote.jar",
+                            "displayName": "Remote 2", "fileDate": "", "releaseType": 1,
+                            "downloadUrl": "{own}/files/remote.jar",
+                            "hashes": [{{"value": "{}", "algo": 1}}]}}]}}"#,
+                        sha1(&remote)
+                    );
+                    &text
+                }
+                "/cf/mods/11/files?gameVersion=1.21.1&modLoaderType=4&pageSize=50" => {
+                    r#"{"data": []}"#
+                }
+                "/cf/mods" => {
+                    r#"{"data": [{"id": 10, "name": "Remote mod", "summary": "", "classId": 6},
+                        {"id": 11, "name": "Closed mod", "summary": "", "classId": 6}]}"#
+                }
+                "/gh/repos/me/mod/releases/latest" => {
+                    text = format!(
+                        r#"{{"tag_name": "v2", "assets": [
+                            {{"name": "remote-neoforge.jar", "size": {},
+                              "browser_download_url": "{own}/files/remote.jar"}},
+                            {{"name": "remote-fabric.jar", "size": 1,
+                              "browser_download_url": "{own}/files/other.jar"}}]}}"#,
+                        remote.len()
+                    );
+                    &text
+                }
+                "/gh/repos/me/pack/releases?per_page=100" => "[]",
+                "/gh/repos/me/pack/releases" => {
+                    text = format!(
+                        r#"{{"tag_name": "v1.0", "html_url": "https://github.com/me/pack/x",
+                            "upload_url": "{own}/gh/upload{{?name,label}}"}}"#
+                    );
+                    &text
+                }
+                "/gh/upload?name=my-pack-1.0.mrpack" => "{}",
+                "/files/remote.jar" => {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        remote.len()
+                    )
+                    .unwrap();
+                    stream.write_all(&remote).unwrap();
+                    continue;
+                }
                 _ => "",
             };
             let status = if answer.is_empty() {
@@ -103,13 +194,13 @@ fn platforms() -> (String, Received) {
             } else {
                 "200 OK"
             };
-            write!(
-                stream,
+            let answer = format!(
                 "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
                 answer.len()
-            )
-            .unwrap();
+            );
+            // Kept first: a test may look as soon as it has the answer.
             kept.lock().unwrap().push((path, head, body));
+            stream.write_all(answer.as_bytes()).unwrap();
         }
     });
     (address, received)
@@ -378,6 +469,230 @@ fn archives_follow_the_format_of_each_platform() {
             "user_jvm_args.txt",
         ]
     );
+}
+
+fn import(archive: &Path, into: &Path) -> (Project, Vec<String>) {
+    LazyLock::force(&WORLD);
+    let store = Store::open();
+    let source = archive::open(archive, &store, &silent).unwrap();
+    let notes = source.notes.clone();
+    let survey = import::survey(source);
+    let created = import::create(&survey, into, &store, true, &silent).unwrap();
+    (created.project, notes)
+}
+
+#[test]
+fn an_archive_becomes_the_same_pack() {
+    let mut pack = Pack::new();
+    pack.sources();
+    let sides = pack.sides();
+    let path = pack.build(Target::Modrinth, "a");
+    let (project, notes) = import(&path, &pack.folder.path().join("imported"));
+    assert!(notes.is_empty(), "{notes:?}");
+    let manifest = &project.manifest;
+    assert_eq!(
+        (manifest.name.as_str(), manifest.loader_version.as_str()),
+        ("My Pack", "21.1.228")
+    );
+    let mut files = pack.project.lock.files.clone();
+    // This format does not know the other platform.
+    files.get_mut("base").unwrap().curseforge = None;
+    assert_eq!(project.lock.files, files);
+    assert_eq!(manifest.mods["map"].side, Some(Side::Client));
+    assert_eq!(manifest.mods["base"].side, None);
+    let again = side::detect(
+        &project,
+        &pack.store,
+        &pack.inspector,
+        &mods::inspect(&project, &pack.store, &pack.inspector),
+    );
+    for (key, found) in &sides {
+        assert_eq!(again[key].side, found.side, "{key}");
+    }
+    let content = |project: &Project| grindstone_engine::project::files(&project.content());
+    let mut expected = content(&pack.project);
+    expected.retain(|path| path != "kubejs/config/web_server.json");
+    assert_eq!(content(&project), expected);
+    let imports = std::env::var_os("GRINDSTONE_HOME").unwrap();
+    let left = fs::read_dir(Path::new(&imports).join("imports")).unwrap();
+    // Other tests import at the same time.
+    assert!(left.count() <= 1);
+}
+
+#[test]
+fn a_curseforge_archive_is_completed_by_the_platform() {
+    let mut pack = Pack::new();
+    pack.sources();
+    let base = pack.project.lock.files.get_mut("base").unwrap();
+    base.modrinth = None;
+    let closed = pack.project.lock.files.get_mut("map").unwrap();
+    closed.curseforge = Some(CurseForge {
+        project: 11,
+        file: 21,
+    });
+    let path = pack.build(Target::CurseForge, "a");
+    let (project, notes) = import(&path, &pack.folder.path().join("imported"));
+    assert_eq!(project.manifest.mods["remote-mod"].name, "Remote mod");
+    assert_eq!(project.lock.files["remote-mod"].path, "mods/remote.jar");
+    assert_eq!(notes.len(), 1);
+    assert!(
+        notes[0].contains("Closed mod: only on the website"),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn a_pack_moves_to_another_loader() {
+    let mut pack = Pack::new();
+    pack.sources();
+    let files = &mut pack.project.lock.files;
+    files.get_mut("base").unwrap().modrinth = None;
+    files.get_mut("map").unwrap().curseforge = Some(CurseForge {
+        project: 11,
+        file: 21,
+    });
+    let cell = compat::check(&pack.project, Loader::Fabric, "1.21.1", true).unwrap();
+    assert_eq!(cell.found.keys().collect::<Vec<_>>(), ["base"]);
+    assert_eq!(
+        (&cell.absent[..], &cell.unknown[..]),
+        (&["map".to_owned()][..], &["maptweaks".to_owned()][..])
+    );
+    let mut change = |version: &str| {
+        compat::change(
+            &mut pack.project,
+            &pack.store,
+            &cell,
+            version,
+            true,
+            &silent,
+        )
+    };
+    assert!(change("1.0; rm").is_err());
+    change("0.20.1").unwrap();
+    let project = Project::open(&pack.project.root).unwrap();
+    assert_eq!(project.manifest.loader, Loader::Fabric);
+    assert_eq!(project.manifest.loader_version, "0.20.1");
+    let base = &project.lock.files["base"];
+    assert_eq!(base.curseforge.as_ref().unwrap().file, 22);
+    assert!(pack.store.has(base));
+    assert!(project.manifest.mods["map"].disabled);
+    assert!(!project.manifest.mods["maptweaks"].disabled);
+}
+
+#[test]
+fn an_archive_cannot_write_elsewhere() {
+    LazyLock::force(&WORLD);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("a.mrpack");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("modrinth.index.json", options).unwrap();
+    zip.write_all(br#"{"files": [], "dependencies": {"minecraft": "1.21.1"}}"#)
+        .unwrap();
+    zip.start_file("overrides/../../evil.txt", options).unwrap();
+    zip.write_all(b"evil").unwrap();
+    zip.finish().unwrap();
+    let error = archive::open(&path, &Store::open(), &silent).unwrap_err();
+    assert!(error.to_string().contains("unsafe path"), "{error:#}");
+}
+
+#[test]
+fn a_mod_comes_from_a_release_of_github() {
+    let mut pack = Pack::new();
+    let found = mods::search(&pack.project, "https://github.com/me/mod").unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].name, "remote-neoforge.jar");
+    let added = mods::add(&mut pack.project, &pack.store, &found[0].source, &silent).unwrap();
+    let file = &pack.project.lock.files[&added[0]];
+    let source = file.github.as_ref().unwrap();
+    assert_eq!(
+        (source.repository.as_str(), source.release.as_str()),
+        ("me/mod", "v2")
+    );
+    assert!(pack.store.has(file));
+    assert!(mods::add(&mut pack.project, &pack.store, &found[0].source, &silent).is_err());
+}
+
+#[test]
+fn a_release_of_github_waits_for_its_author() {
+    let mut pack = Pack::new();
+    let archive = pack.build(Target::Modrinth, "a");
+    let release = Release {
+        archive: &archive,
+        server: None,
+        changelog: "- New",
+        channel: Channel::Beta,
+        visible: false,
+    };
+    let send = |pack: &Pack| github::publish(&pack.project, &[&archive], &release, &silent);
+    assert!(send(&pack).is_err());
+    pack.project.manifest.publish.github = Some("me/pack".into());
+    assert_eq!(send(&pack).unwrap(), "https://github.com/me/pack/x");
+    let received = WORLD.received.lock().unwrap();
+    let find = |wanted: &str| received.iter().find(|(path, ..)| path == wanted).unwrap();
+    let (_, head, body) = find("/gh/repos/me/pack/releases");
+    assert!(head.contains("Bearer test-github"));
+    let body: Value = serde_json::from_slice(body).unwrap();
+    assert_eq!(
+        (&body["draft"], &body["prerelease"], &body["tag_name"]),
+        (&true.into(), &true.into(), &"v1.0".into())
+    );
+    let (.., sent) = find("/gh/upload?name=my-pack-1.0.mrpack");
+    assert_eq!(*sent, fs::read(&archive).unwrap());
+}
+
+#[test]
+fn a_deployment_only_moves_what_changed() {
+    let mut pack = Pack::new();
+    let home = PathBuf::from(std::env::var_os("GRINDSTONE_SSH").unwrap());
+    let remote = home.parent().unwrap().join("server/packs/it's here");
+    let local = pack.folder.path().join("server");
+    let destinations = [
+        (local.display().to_string(), local.clone()),
+        ("me@host:packs/it's here".to_owned(), remote),
+    ];
+    let plan = |pack: &Pack, to: &str| {
+        let to = deploy::Destination::parse(to).unwrap();
+        deploy::plan(&pack.project, &pack.store, &pack.sides(), to).unwrap()
+    };
+    for (to, folder) in &destinations {
+        let first = plan(&pack, to);
+        assert_eq!(first.sent.len(), 7, "{:?}", first.sent);
+        deploy::run(&first, &silent).unwrap();
+        assert!(folder.join("mods/base.jar").is_file());
+        assert!(!folder.join("mods/map.jar").exists());
+        write(&folder.join("world/level.dat"), "world");
+        write(&folder.join("mods/theirs.jar"), "jar");
+        write(&folder.join("config/base.toml"), "changed there");
+        write(&folder.join("user_jvm_args.txt"), "-Xmx9G");
+    }
+    let same = plan(&pack, &destinations[1].0);
+    assert!(same.sent.is_empty() && same.removed.is_empty());
+    assert_eq!(same.foreign, ["theirs.jar"]);
+
+    pack.write("config/base.toml", "speed = 2\n");
+    pack.project.manifest.memory = 8192;
+    mods::remove(&mut pack.project, "base").unwrap();
+    for (to, folder) in &destinations {
+        let next = plan(&pack, to);
+        assert_eq!(next.sent, ["config/base.toml"], "{to}");
+        assert_eq!(next.removed, ["mods/base.jar"]);
+        deploy::run(&next, &silent).unwrap();
+        let read = |path: &str| fs::read_to_string(folder.join(path)).unwrap();
+        assert_eq!(read("config/base.toml"), "speed = 2\n");
+        assert_eq!(read("user_jvm_args.txt"), "-Xmx9G");
+        assert_eq!(read("world/level.dat"), "world");
+        assert_eq!(read("mods/theirs.jar"), "jar");
+        assert!(!folder.join("mods/base.jar").exists());
+        assert!(!folder.join(".grindstone-new").exists());
+        let backups = fs::read_dir(folder.join(".grindstone-backup")).unwrap();
+        let backup = backups.flatten().next().unwrap().path();
+        assert_eq!(
+            fs::read_to_string(backup.join("config/base.toml")).unwrap(),
+            "changed there"
+        );
+        assert!(plan(&pack, to).sent.is_empty());
+    }
 }
 
 #[test]

@@ -23,8 +23,6 @@ pub struct Jar {
     pub nested: Vec<Mod>,
     /// Loaders this jar has metadata for.
     pub loaders: Vec<Loader>,
-    /// Only has metadata for a loader that is not supported, such as old Forge.
-    pub foreign: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -59,8 +57,19 @@ pub enum Kind {
 }
 
 impl Jar {
+    /// Mods with the metadata that this loader reads.
     pub fn mods_for(&self, loader: Loader) -> impl Iterator<Item = &Mod> {
-        self.mods.iter().filter(move |found| found.loader == loader)
+        let has = |wanted: &&Loader| self.mods.iter().any(|found| found.loader == **wanted);
+        let read = loader.runs().iter().find(has).copied();
+        self.mods
+            .iter()
+            .filter(move |found| Some(found.loader) == read)
+    }
+
+    /// Mods made for Fabric, which Connector can run on NeoForge.
+    pub fn for_connector(&self) -> impl Iterator<Item = &Mod> {
+        let is_fabric = |found: &&Mod| found.loader == Loader::Fabric;
+        self.mods.iter().filter(is_fabric)
     }
 
     /// The mod this jar is known for.
@@ -87,18 +96,27 @@ fn read(input: impl Read + Seek, depth: usize) -> Result<Jar> {
     let mut jar = Jar::default();
     if let Some(data) = entry(&mut archive, "META-INF/neoforge.mods.toml") {
         let manifest = entry(&mut archive, "META-INF/MANIFEST.MF").unwrap_or_default();
-        jar.mods
-            .extend(neoforge(&data, &manifest).unwrap_or_default());
+        let found = forge_like(&data, &manifest, Loader::NeoForge);
+        jar.mods.extend(found.unwrap_or_default());
         jar.loaders.push(Loader::NeoForge);
+    }
+    if let Some(data) = entry(&mut archive, "META-INF/mods.toml") {
+        let manifest = entry(&mut archive, "META-INF/MANIFEST.MF").unwrap_or_default();
+        let found = forge_like(&data, &manifest, Loader::Forge);
+        jar.mods.extend(found.unwrap_or_default());
+        jar.loaders.push(Loader::Forge);
+    } else if let Some(data) = entry(&mut archive, "mcmod.info") {
+        jar.mods.extend(old_forge(&data));
+        jar.loaders.push(Loader::Forge);
     }
     if let Some(data) = entry(&mut archive, "fabric.mod.json") {
         jar.mods.extend(fabric(&data));
         jar.loaders.push(Loader::Fabric);
     }
-    jar.foreign = jar.loaders.is_empty()
-        && ["META-INF/mods.toml", "quilt.mod.json", "mcmod.info"]
-            .iter()
-            .any(|name| archive.index_for_name(name).is_some());
+    if let Some(data) = entry(&mut archive, "quilt.mod.json") {
+        jar.mods.extend(quilt(&data));
+        jar.loaders.push(Loader::Quilt);
+    }
     if depth < 4 {
         let nested: Vec<String> = archive
             .file_names()
@@ -126,7 +144,8 @@ fn text(value: &toml::Value, key: &str) -> String {
         .to_owned()
 }
 
-fn neoforge(data: &[u8], manifest: &[u8]) -> Option<Vec<Mod>> {
+/// `mods.toml`, whose format NeoForge kept.
+fn forge_like(data: &[u8], manifest: &[u8], loader: Loader) -> Option<Vec<Mod>> {
     let file: toml::Table = String::from_utf8_lossy(data)
         .trim_start_matches('\u{feff}')
         .parse()
@@ -140,6 +159,7 @@ fn neoforge(data: &[u8], manifest: &[u8]) -> Option<Vec<Mod>> {
     let mods = file.get("mods")?.as_array()?;
     let of_file = |key| text(&toml::Value::Table(file.clone()), key);
     let (language, license) = (of_file("modLoader"), of_file("license"));
+    let is_for_client = file.get("clientSideOnly").and_then(toml::Value::as_bool);
     let read = |value: &toml::Value| {
         let id = text(value, "modId");
         let version = text(value, "version").replace("${file.jarVersion}", jar_version);
@@ -182,9 +202,9 @@ fn neoforge(data: &[u8], manifest: &[u8]) -> Option<Vec<Mod>> {
             name: if name.is_empty() { id.clone() } else { name },
             id,
             version,
-            loader: Loader::NeoForge,
+            loader,
             license: license.trim().to_owned(),
-            side: None,
+            side: (is_for_client == Some(true)).then_some(Side::Client),
             starts_on_client: false,
             also_known_as: Vec::new(),
             dependencies,
@@ -193,12 +213,129 @@ fn neoforge(data: &[u8], manifest: &[u8]) -> Option<Vec<Mod>> {
     Some(mods.iter().map(read).collect())
 }
 
-fn fabric(data: &[u8]) -> Option<Mod> {
+/// Loaders accept line breaks inside texts.
+fn lenient_json(data: &[u8]) -> Option<Value> {
     let source = String::from_utf8_lossy(data);
-    let file: Value = serde_json::from_str(&source)
-        // Fabric accepts line breaks inside texts.
+    let source = source.trim_start_matches('\u{feff}');
+    serde_json::from_str(source)
         .or_else(|_| serde_json::from_str(&source.replace(['\n', '\r', '\t'], " ")))
-        .ok()?;
+        .ok()
+}
+
+/// `mcmod.info`, until Minecraft 1.12. It is only informative: what a mod requires is
+/// usually written in its code.
+fn old_forge(data: &[u8]) -> Vec<Mod> {
+    let Some(file) = lenient_json(data) else {
+        return Vec::new();
+    };
+    let list = file.as_array().or(file["modList"].as_array());
+    let read = |found: &Value| {
+        let text = |key: &str| found[key].as_str().unwrap_or_default().to_owned();
+        let id = text("modid");
+        let requires = found["requiredMods"].as_array().into_iter().flatten();
+        let is_followed = found["useDependencyInformation"].as_bool() == Some(true);
+        let dependencies = requires
+            .filter(|_| is_followed)
+            .filter_map(|wanted| {
+                let wanted = wanted.as_str()?;
+                let (id, range) = wanted.split_once('@').unwrap_or((wanted, ""));
+                Some(Dependency {
+                    id: id.to_owned(),
+                    range: range.to_owned(),
+                    kind: Kind::Required,
+                    side: Side::Both,
+                })
+            })
+            .collect();
+        (!id.is_empty()).then(|| Mod {
+            name: Some(text("name"))
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| id.clone()),
+            version: text("version"),
+            loader: Loader::Forge,
+            license: String::new(),
+            side: None,
+            starts_on_client: false,
+            also_known_as: Vec::new(),
+            dependencies,
+            id,
+        })
+    };
+    list.into_iter().flatten().filter_map(read).collect()
+}
+
+/// A range of Quilt: a text, a list of choices, or `any` and `all`.
+fn quilt_range(range: &Value) -> String {
+    let join = |list: &Vec<Value>, by: &str| -> String {
+        let parts: Vec<String> = list.iter().map(quilt_range).collect();
+        parts.join(by)
+    };
+    match range {
+        Value::String(text) => text.clone(),
+        Value::Array(list) => join(list, "||"),
+        Value::Object(rules) => match (&rules.get("any"), &rules.get("all")) {
+            (Some(Value::Array(list)), _) => join(list, "||"),
+            (_, Some(Value::Array(list))) => join(list, " "),
+            _ => "*".into(),
+        },
+        _ => "*".into(),
+    }
+}
+
+fn quilt(data: &[u8]) -> Option<Mod> {
+    let file = lenient_json(data)?;
+    let loader = &file["quilt_loader"];
+    let id = loader["id"].as_str()?.to_owned();
+    let mut dependencies = Vec::new();
+    for (field, kind) in [("depends", Kind::Required), ("breaks", Kind::Incompatible)] {
+        for wanted in loader[field].as_array().into_iter().flatten() {
+            // A list means that any of them is enough.
+            let Some(id) = wanted.as_str().or(wanted["id"].as_str()) else {
+                continue;
+            };
+            let is_optional = wanted["optional"].as_bool() == Some(true);
+            dependencies.push(Dependency {
+                id: id.rsplit(':').next().unwrap_or(id).to_owned(),
+                range: quilt_range(&wanted["versions"]),
+                kind: if is_optional { Kind::Optional } else { kind },
+                side: Side::Both,
+            });
+        }
+    }
+    let metadata = &loader["metadata"];
+    let license = &metadata["license"];
+    let starts = &loader["entrypoints"];
+    Some(Mod {
+        name: metadata["name"].as_str().unwrap_or(&id).to_owned(),
+        version: loader["version"].as_str().unwrap_or_default().to_owned(),
+        loader: Loader::Quilt,
+        license: license
+            .as_str()
+            .or(license["id"].as_str())
+            .unwrap_or_default()
+            .to_owned(),
+        side: match file["minecraft"]["environment"].as_str() {
+            Some("client") => Some(Side::Client),
+            Some("dedicated_server") => Some(Side::Server),
+            _ => None,
+        },
+        starts_on_client: !starts["client_init"].is_null()
+            && starts["init"].is_null()
+            && starts["server_init"].is_null(),
+        also_known_as: loader["provides"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|known| known.as_str().or(known["id"].as_str()))
+            .map(|id| id.rsplit(':').next().unwrap_or(id).to_owned())
+            .collect(),
+        dependencies,
+        id,
+    })
+}
+
+fn fabric(data: &[u8]) -> Option<Mod> {
+    let file = lenient_json(data)?;
     let id = file["id"].as_str()?.to_owned();
     let mut dependencies = Vec::new();
     for (field, kind) in [("depends", Kind::Required), ("breaks", Kind::Incompatible)] {
@@ -260,7 +397,7 @@ pub struct Inspector {
 /// What the code of a jar suggests about where it runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Clues {
-    /// Every class that NeoForge starts is reserved to this side.
+    /// Every class that the loader starts is reserved to this side.
     pub entry: Option<Side>,
     /// It only changes the code of the client, and brings no data.
     pub looks_client: bool,
@@ -271,7 +408,11 @@ fn clues(path: &Path) -> Result<Clues> {
     let mut archive = ZipArchive::new(BufReader::new(fs::File::open(path)?))?;
     let mut entries = Vec::new();
     let (mut mixins, mut has_data) = (Vec::new(), false);
-    let marker = memmem::Finder::new("Lnet/neoforged/fml/common/Mod;");
+    let markers = [
+        "Lnet/neoforged/fml/common/Mod;",
+        "Lnet/minecraftforge/fml/common/Mod;",
+    ]
+    .map(memmem::Finder::new);
     let mut bytes = Vec::new();
     for at in 0..archive.len() {
         let mut file = archive.by_index(at)?;
@@ -285,7 +426,7 @@ fn clues(path: &Path) -> Result<Clues> {
         file.read_to_end(&mut bytes)?;
         if is_mixins {
             mixins.extend(serde_json::from_slice::<Value>(&bytes));
-        } else if marker.find(&bytes).is_some() {
+        } else if markers.iter().any(|marker| marker.find(&bytes).is_some()) {
             entries.extend(grindstone_kube_types::dist::of(&bytes));
         }
     }
@@ -419,5 +560,70 @@ mod tests {
         assert_eq!(read(entries), (None, true));
         let entries = r#", "entrypoints": {"client": ["a.Client"], "main": ["a.Main"]}"#;
         assert_eq!(read(entries), (None, false));
+    }
+
+    #[test]
+    fn metadata_of_the_other_loaders_is_read() {
+        let forge = br#"
+            modLoader = "javafml"
+            license = "MIT"
+            clientSideOnly = true
+            [[mods]]
+            modId = "a"
+            version = "${file.jarVersion}"
+            [[dependencies.a]]
+            modId = "forge"
+            mandatory = true
+            versionRange = "[47,)"
+        "#;
+        let found = forge_like(forge, b"Implementation-Version: 1.2\n", Loader::Forge).unwrap();
+        assert_eq!(
+            (found[0].version.as_str(), found[0].side),
+            ("1.2", Some(Side::Client))
+        );
+        assert_eq!(found[0].dependencies[0].range, "[47,)");
+
+        let quilt = quilt(
+            br#"{"schema_version": 1, "quilt_loader": {"id": "b", "version": "2.0",
+                "metadata": {"name": "B", "license": {"id": "LGPL-3.0"}},
+                "provides": [{"id": "group:old_b"}],
+                "depends": ["c", {"id": "group:d", "versions": {"any": [">=1", "0.5"]}},
+                    {"id": "e", "optional": true}]}}"#,
+        )
+        .unwrap();
+        let wanted: Vec<_> = quilt
+            .dependencies
+            .iter()
+            .map(|wanted| (wanted.id.as_str(), wanted.range.as_str(), wanted.kind))
+            .collect();
+        assert_eq!(
+            wanted,
+            [
+                ("c", "*", Kind::Required),
+                ("d", ">=1||0.5", Kind::Required),
+                ("e", "*", Kind::Optional)
+            ]
+        );
+        assert_eq!(
+            (quilt.license.as_str(), &quilt.also_known_as[..]),
+            ("LGPL-3.0", &["old_b".to_owned()][..])
+        );
+
+        let old =
+            old_forge(b"[{\"modid\": \"f\", \"description\": \"two\nlines\", \"version\": \"3\"}]");
+        assert_eq!((old[0].id.as_str(), old[0].name.as_str()), ("f", "f"));
+
+        let jar = Jar {
+            mods: vec![quilt, fabric(br#"{"id": "b", "version": "2"}"#).unwrap()],
+            ..Jar::default()
+        };
+        let read = |loader| {
+            jar.mods_for(loader)
+                .map(|found| found.loader)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(read(Loader::Quilt), [Loader::Quilt]);
+        assert_eq!(read(Loader::Fabric), [Loader::Fabric]);
+        assert!(read(Loader::Forge).is_empty());
     }
 }

@@ -48,6 +48,11 @@ fn hash(mut input: impl Read, mut output: impl Write) -> Result<Hashes> {
     })
 }
 
+/// SHA-1 of a text, to tell whether it changed.
+pub(crate) fn hash_text(text: &str) -> String {
+    hash(text.as_bytes(), std::io::sink()).map_or_else(|_| String::new(), |hashes| hashes.sha1)
+}
+
 pub fn hash_file(path: &Path) -> Result<Hashes> {
     let file = fs::File::open(path).with_context(|| path.display().to_string())?;
     hash(file, std::io::sink())

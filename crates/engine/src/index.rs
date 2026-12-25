@@ -283,11 +283,12 @@ pub fn namespaces(
         .and_then(|file| jars.get(&file.sha512))
         .into_iter()
         .flat_map(|jar| {
-            let native = jar.mods_for(loader).next().is_some();
-            jar.mods
-                .iter()
-                .filter(move |found| !native || found.loader == loader)
-                .map(|found| found.id.clone())
+            let native: Vec<String> = jar.mods_for(loader).map(|found| found.id.clone()).collect();
+            if native.is_empty() {
+                jar.mods.iter().map(|found| found.id.clone()).collect()
+            } else {
+                native
+            }
         })
         .collect()
 }

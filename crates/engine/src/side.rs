@@ -98,7 +98,11 @@ fn one(
     // On NeoForge, Connector runs mods that only know Fabric.
     let main = jar.main(loader).or(jar.mods.first());
     if let Some(side) = main.and_then(|found| found.side) {
-        return Found::new(side, Certain, "Declared by the mod, and enforced by Fabric");
+        return Found::new(
+            side,
+            Certain,
+            "Declared by the mod, and enforced by its loader",
+        );
     }
     let declared = file.modrinth.as_ref().and_then(|source| source.side);
     let starts_on_client = main.is_some_and(|found| found.starts_on_client);

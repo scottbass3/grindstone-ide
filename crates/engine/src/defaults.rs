@@ -20,8 +20,8 @@ use crate::{
     git,
     import::{self, Reason},
     lab::{self, End, Goal, Lab},
+    launcher::Launcher,
     paths,
-    prism::Prism,
     project::{Project, files},
     store::Store,
 };
@@ -108,6 +108,7 @@ fn copy(game: &Path, target: &Path) -> Result<()> {
     if target.exists() {
         fs::remove_dir_all(target)?;
     }
+    fs::create_dir_all(target)?;
     for path in written_by_mods(game) {
         paths::write(&target.join(&path), fs::read(game.join(&path))?)?;
     }
@@ -135,7 +136,7 @@ fn unstable(before: &Path, after: &Path) -> BTreeMap<String, Vec<String>> {
 pub fn generate(
     project: &Project,
     store: &Store,
-    prism_folder: &Path,
+    launcher: Launcher,
     extra: &[String],
     cancel: &AtomicBool,
     progress: Progress,
@@ -145,7 +146,7 @@ pub fn generate(
     }
     let mods: BTreeSet<String> = project.enabled().map(|(key, _)| key.clone()).collect();
     let work = library().join(format!("{}.new", identity(project)));
-    let lab = Lab::create(project, Prism::open(prism_folder)?)?;
+    let lab = Lab::create(project, launcher)?;
     let result = launches(&lab, project, store, &mods, &work, extra, cancel, progress);
     // The reason of a failure matters more than leftovers, which the next trial deletes.
     let removed = lab.remove();

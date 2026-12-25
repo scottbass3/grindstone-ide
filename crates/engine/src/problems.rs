@@ -172,9 +172,9 @@ pub(crate) fn mods(
         let native: Vec<&Mod> = jar.mods_for(loader).collect();
         if !native.is_empty() {
             running.extend(native.into_iter().map(|found| (*key, found)));
-        } else if has_connector && !jar.mods.is_empty() {
-            running.extend(jar.mods.iter().map(|found| (*key, found)));
-        } else if jar.foreign || !jar.mods.is_empty() {
+        } else if has_connector && jar.for_connector().next().is_some() {
+            running.extend(jar.for_connector().map(|found| (*key, found)));
+        } else if !jar.loaders.is_empty() {
             let message = format!(
                 "{} is made for another loader than {loader}",
                 reporter.name(key)
@@ -205,9 +205,9 @@ pub(crate) fn mods(
 
     let mut present: HashMap<String, Vec<&str>> = HashMap::new();
     let nested = enabled.iter().flat_map(|(_, jar)| {
-        jar.nested
-            .iter()
-            .filter(|found| found.loader == loader || has_connector)
+        jar.nested.iter().filter(|found| {
+            loader.runs().contains(&found.loader) || has_connector && found.loader == Loader::Fabric
+        })
     });
     for found in running.iter().map(|(_, found)| *found).chain(nested) {
         for id in std::iter::once(&found.id).chain(&found.also_known_as) {
@@ -226,6 +226,12 @@ pub(crate) fn mods(
         }
         Loader::NeoForge => present.insert("neoforge".into(), vec![&manifest.loader_version]),
         Loader::Fabric => present.insert("fabricloader".into(), vec![&manifest.loader_version]),
+        Loader::Forge => present.insert("forge".into(), vec![&manifest.loader_version]),
+        Loader::Quilt => {
+            // Quilt says which version of Fabric's loader it stands for, but only once started.
+            present.insert("fabricloader".into(), vec!["any"]);
+            present.insert("quilt_loader".into(), vec![&manifest.loader_version])
+        }
     };
 
     let disabled: HashSet<String> = project
@@ -239,7 +245,7 @@ pub(crate) fn mods(
 
     for (key, found) in &running {
         // Fabric mods run by Connector: versions and names are only indicative.
-        let foreign = found.loader != loader;
+        let foreign = !loader.runs().contains(&found.loader);
         for dependency in &found.dependencies {
             let id = plain(&dependency.id);
             if matches!(id.as_str(), "java" | "fabricloader" if loader == Loader::NeoForge)

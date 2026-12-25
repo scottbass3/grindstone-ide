@@ -1,24 +1,33 @@
 //! Everything Grindstone IDE does, without its interface.
 
+pub mod account;
+pub mod archive;
 pub mod bisect;
 pub mod changelog;
 pub mod ci;
+pub mod compat;
 pub mod crash;
 pub mod curseforge;
 pub mod defaults;
+pub mod deploy;
 pub mod edit;
 pub mod export;
+pub mod game;
 pub mod git;
+pub mod github;
 pub mod http;
 pub mod import;
 pub mod index;
 pub mod jar;
+pub mod java;
 pub mod lab;
+pub mod launcher;
 pub mod log;
 pub mod modrinth;
 pub mod mods;
 pub mod pack;
 pub mod paths;
+pub mod plugin;
 pub mod prism;
 pub mod problems;
 pub mod project;

@@ -130,11 +130,23 @@ fn list(items: &[impl AsRef<str>]) -> String {
     http::encode(&json!(items).to_string())
 }
 
+fn accepted(loader: pack::Loader) -> Vec<&'static str> {
+    loader.runs().iter().map(|loader| loader.id()).collect()
+}
+
 /// Versions that contain these files, by SHA-512.
 pub fn identify(hashes: &[String]) -> Result<HashMap<String, Version>> {
+    identify_by("sha512", hashes)
+}
+
+pub fn identify_sha1(hashes: &[String]) -> Result<HashMap<String, Version>> {
+    identify_by("sha1", hashes)
+}
+
+fn identify_by(algorithm: &str, hashes: &[String]) -> Result<HashMap<String, Version>> {
     let mut found = HashMap::new();
     for hashes in hashes.chunks(500) {
-        let body = json!({ "hashes": hashes, "algorithm": "sha512" });
+        let body = json!({ "hashes": hashes, "algorithm": algorithm });
         found.extend(http::post::<HashMap<String, Version>>(
             &url("/version_files"),
             &[],
@@ -155,7 +167,7 @@ pub fn latest(
         let body = json!({
             "hashes": hashes,
             "algorithm": "sha512",
-            "loaders": [loader.id()],
+            "loaders": accepted(loader),
             "game_versions": [minecraft],
         });
         found.extend(http::post::<HashMap<String, Version>>(
@@ -193,12 +205,12 @@ pub fn search(query: &str, minecraft: &str, loader: pack::Loader) -> Result<Vec<
         "project_type:shader",
     ];
     // Resource packs and shaders have no mod loader.
-    let loader = format!("categories:{}", loader.id());
-    let facets = json!([
-        kinds,
-        [loader, kinds[1], kinds[2]],
-        [format!("versions:{minecraft}")]
-    ]);
+    let mut loaders: Vec<String> = accepted(loader)
+        .iter()
+        .map(|id| format!("categories:{id}"))
+        .collect();
+    loaders.extend(kinds[1..].iter().map(|kind| (*kind).to_owned()));
+    let facets = json!([kinds, loaders, [format!("versions:{minecraft}")]]);
     let path = format!(
         "/search?limit=30&query={}&facets={}",
         http::encode(query),
@@ -215,7 +227,7 @@ pub fn versions(project: &Project, minecraft: &str, loader: pack::Loader) -> Res
         list(&[minecraft])
     );
     if project.project_type == "mod" {
-        path += &format!("&loaders={}", list(&[loader.id()]));
+        path += &format!("&loaders={}", list(&accepted(loader)));
     }
     let mut versions: Vec<Version> = http::get(&url(&path), &[])?;
     versions.sort_by(|a, b| b.date_published.cmp(&a.date_published));

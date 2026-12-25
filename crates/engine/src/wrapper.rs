@@ -1,4 +1,4 @@
-//! Runs in place of Java, between Prism Launcher and the game.
+//! Runs in place of Java, between the launcher and the game.
 
 use std::{
     ffi::OsString,
@@ -18,6 +18,9 @@ use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
 
 use crate::{paths, prism::OWN_FOLDER};
+
+/// Names a file of arguments with a secret, deleted as soon as Java has read it.
+pub const ARGUMENTS: &str = "GRINDSTONE_ARGUMENTS";
 
 pub struct Run {
     pub folder: PathBuf,
@@ -101,10 +104,14 @@ fn copy(
     mut from: impl Read + Send + 'static,
     mut file: Option<File>,
     mut to: impl Write + Send + 'static,
+    private: Option<PathBuf>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut buffer = [0; 16 * 1024];
         while let Ok(length @ 1..) = from.read(&mut buffer) {
+            if let Some(private) = &private {
+                let _ = fs::remove_file(private);
+            }
             if let Some(file) = &mut file {
                 let _ = file.write_all(&buffer[..length]);
             }
@@ -120,7 +127,9 @@ pub fn run(command: &[OsString]) -> Result<i32> {
     let run = Run::of(Path::new(&std::env::var_os("INST_DIR").unwrap_or_default()));
     run.renew();
 
+    let private = std::env::var_os(ARGUMENTS).map(PathBuf::from);
     let mut command = Command::new(program);
+    command.env_remove(ARGUMENTS);
     command
         .args(arguments)
         // Prism sends the account's access token there: the game reads it directly.
@@ -149,14 +158,19 @@ pub fn run(command: &[OsString]) -> Result<i32> {
             child.stdout.take().unwrap(),
             run.output("output.log"),
             std::io::stdout(),
+            private.clone(),
         ),
         copy(
             child.stderr.take().unwrap(),
             run.output("errors.log"),
             std::io::stderr(),
+            private.clone(),
         ),
     ];
     let status = child.wait()?;
+    if let Some(private) = private {
+        let _ = fs::remove_file(private);
+    }
     for copy in copies {
         let _ = copy.join();
     }

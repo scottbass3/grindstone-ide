@@ -137,6 +137,11 @@ mod maven {
     }
 }
 
+/// Order of two versions, as Maven sees it.
+pub fn compare(a: &str, b: &str) -> Ordering {
+    maven::compare(a, b)
+}
+
 /// Fabric compares versions like semantic versioning, with any count of numbers.
 fn semantic(a: &str, b: &str) -> Ordering {
     let split = |version: &str| -> (Vec<u64>, Option<Vec<Result<u64, String>>>) {
@@ -166,11 +171,27 @@ fn semantic(a: &str, b: &str) -> Ordering {
     })
 }
 
+/// Java that a version of Minecraft runs with.
+pub fn java_major(minecraft: &str) -> u32 {
+    let mut numbers = minecraft
+        .split(['.', '-'])
+        .map(|part| part.parse::<u32>().unwrap_or(0));
+    let mut next = || numbers.next().unwrap_or(0);
+    match (next(), next(), next()) {
+        (26.., _, _) => 25,
+        (1, 21.., _) | (1, 20, 5..) => 21,
+        (1, 18.., _) => 17,
+        (1, 17, _) => 16,
+        (1, _, _) => 8,
+        _ => 21,
+    }
+}
+
 /// Whether a version is accepted. Ranges that cannot be read accept everything.
 pub fn accepts(loader: Loader, range: &str, version: &str) -> bool {
     match loader {
-        Loader::NeoForge => maven_range(range, version),
-        Loader::Fabric => range.split("||").any(|range| {
+        Loader::NeoForge | Loader::Forge => maven_range(range, version),
+        Loader::Fabric | Loader::Quilt => range.split("||").any(|range| {
             range
                 .split_whitespace()
                 .all(|part| predicate(part, version))
@@ -257,6 +278,14 @@ fn predicate(range: &str, version: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_version_of_the_game_has_its_java() {
+        let found = [
+            "1.12.2", "1.17.1", "1.18.2", "1.20.1", "1.20.6", "1.21.1", "26.1.2",
+        ];
+        assert_eq!(found.map(java_major), [8, 16, 17, 17, 21, 21, 25]);
+    }
 
     #[test]
     fn versions_are_ordered() {

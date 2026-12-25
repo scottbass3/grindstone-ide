@@ -18,6 +18,7 @@ libc.workspace = true
 memchr = "2"
 notify = "9"
 rayon = "1"
+rquickjs = "0.15"
 serde.workspace = true
 serde_json.workspace = true
 sha1 = "0.10"

@@ -1,4 +1,4 @@
-//! Where NeoForge starts a mod.
+//! Where NeoForge or Forge starts a mod.
 
 use cafebabe::attributes::AnnotationElementValue;
 
@@ -8,6 +8,19 @@ use crate::classes::annotations;
 pub fn of(class: &[u8]) -> Option<Vec<String>> {
     let class = cafebabe::parse_class(class).ok()?;
     let (_, annotation) = annotations(&class.attributes).find(|(name, _)| name == "Mod")?;
+    let is_set = |name: &str| {
+        annotation.elements.iter().any(|element| {
+            element.name == name
+                && matches!(element.value, AnnotationElementValue::BooleanConstant(1))
+        })
+    };
+    // Until Minecraft 1.12.
+    if is_set("clientSideOnly") {
+        return Some(vec!["CLIENT".into()]);
+    }
+    if is_set("serverSideOnly") {
+        return Some(vec!["DEDICATED_SERVER".into()]);
+    }
     let sides = annotation
         .elements
         .iter()

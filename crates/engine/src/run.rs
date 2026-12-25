@@ -17,8 +17,8 @@ pub use crate::sync::Pushed;
 use crate::{
     Progress, crash,
     jar::Jar,
+    launcher::Launcher,
     log::{Parser, Record, Tail},
-    prism::Prism,
     project::Project,
     store::Store,
     sync::Sync,
@@ -54,23 +54,23 @@ pub struct Instance {
 
 impl Instance {
     /// Finds the instance of a project, without changing anything.
-    pub fn find(project: &Project, prism: &Prism) -> Option<Self> {
-        let id = project.local.instance.clone()?;
-        let folder = prism.owned(&id, &project.root)?;
+    pub fn find(project: &Project, launcher: &Launcher) -> Option<Self> {
+        let id = launcher.known(&project.local)?.clone();
+        let folder = launcher.owned(&id, &project.root)?;
         Some(Self { id, folder })
     }
 
     /// Creates the instance if needed, and pushes the project into it.
     pub fn prepare(
         project: &mut Project,
-        prism: &Prism,
+        launcher: &Launcher,
         store: &Store,
         progress: Progress,
     ) -> Result<(Self, Pushed)> {
-        let instance = match Self::find(project, prism) {
+        let instance = match Self::find(project, launcher) {
             Some(instance) => {
                 if running(&instance.folder).is_none() {
-                    prism.update(&instance.id, &project.manifest)?;
+                    launcher.update(&instance.id, &project.manifest)?;
                 }
                 instance
             }
@@ -80,23 +80,23 @@ impl Instance {
                     .trial
                     .as_ref()
                     .or(project.local.variant.as_ref());
-                let id = match own {
-                    Some(name) => prism.create_named(
-                        &project.manifest,
-                        &project.root,
-                        &format!("Grindstone, {name}"),
-                    )?,
-                    None => prism.create(&project.manifest, &project.root)?,
+                let purpose = match own {
+                    Some(name) => format!("Grindstone, {name}"),
+                    None => "Grindstone".to_owned(),
                 };
-                project.local.instance = Some(id.clone());
+                let id = launcher.create(&project.manifest, &project.root, &purpose)?;
+                launcher.remember(&mut project.local, id.clone());
                 project.save_local()?;
-                let folder = prism.instance(&id)?;
+                let folder = launcher.instance(&id)?;
                 Sync::new(project, &game_folder(&folder)).reset()?;
                 Self { id, folder }
             }
         };
         let game = game_folder(&instance.folder);
         let is_running = running(&instance.folder).is_some();
+        if !is_running {
+            launcher.install(&project.manifest, progress)?;
+        }
         let pushed = Sync::new(project, &game).push(store, is_running, progress)?;
         Ok((instance, pushed))
     }
@@ -125,10 +125,12 @@ pub struct Outcome {
 pub struct Follower {
     instance: PathBuf,
     log: PathBuf,
-    /// Prism, until the game starts.
-    launcher: Option<Launcher>,
-    /// Prism after the game started, when this program started it.
-    prism: Option<Child>,
+    /// Name of the launcher.
+    name: &'static str,
+    /// The launcher, until the game starts.
+    launcher: Option<Start>,
+    /// The launcher after the game started, when this program started it.
+    left: Option<Child>,
     output: Tail,
     errors: Tail,
     parser: Parser,
@@ -139,7 +141,7 @@ pub struct Follower {
     ended: bool,
 }
 
-struct Launcher {
+struct Start {
     process: Child,
     before: Option<Value>,
     handover: Option<Instant>,
@@ -148,29 +150,30 @@ struct Launcher {
 }
 
 impl Follower {
-    pub fn launch(prism: &Prism, instance: &Instance, extra: &[String]) -> Result<Self> {
+    pub fn launch(launcher: &Launcher, instance: &Instance, extra: &[String]) -> Result<Self> {
         if running(&instance.folder).is_some() {
             bail!("The game is already running");
         }
         let before = Run::of(&instance.folder).events().first().cloned();
-        let process = prism.launch(&instance.id, extra)?;
-        let (root, id, options) = (prism.root.clone(), instance.id.clone(), extra.to_vec());
-        let mut follower = Self::attach(prism, instance);
-        follower.launcher = Some(Launcher {
+        let process = launcher.launch(&instance.id, extra)?;
+        let (again, id, options) = (launcher.clone(), instance.id.clone(), extra.to_vec());
+        let mut follower = Self::attach(launcher, instance);
+        follower.launcher = Some(Start {
             process,
             before,
             handover: None,
-            again: Some(Box::new(move || Prism::open(&root)?.launch(&id, &options))),
+            again: Some(Box::new(move || again.launch(&id, &options))),
         });
         Ok(follower)
     }
 
-    pub fn attach(prism: &Prism, instance: &Instance) -> Self {
+    pub fn attach(launcher: &Launcher, instance: &Instance) -> Self {
         let run = Run::of(&instance.folder);
         Self {
-            log: prism.log(),
+            log: launcher.log(),
+            name: launcher.name(),
             launcher: None,
-            prism: None,
+            left: None,
             output: Tail::new(run.folder.join("output.log")),
             errors: Tail::new(run.folder.join("errors.log")),
             parser: Parser::default(),
@@ -183,16 +186,16 @@ impl Follower {
         }
     }
 
-    /// Whether Java was started, and not only Prism.
+    /// Whether Java was started, and not only the launcher.
     pub fn has_started(&self) -> bool {
         self.started.is_some() && self.launcher.is_none()
     }
 
-    /// Waits for Prism to close after the game, for it to accept another launch.
-    pub fn wait_for_prism(&mut self, limit: Duration) {
+    /// Waits for the launcher to close after the game, for it to accept another launch.
+    pub fn wait_for_launcher(&mut self, limit: Duration) {
         let start = Instant::now();
-        while let Some(prism) = &mut self.prism
-            && matches!(prism.try_wait(), Ok(None))
+        while let Some(left) = &mut self.left
+            && matches!(left.try_wait(), Ok(None))
             && start.elapsed() < limit
         {
             sleep(Duration::from_millis(100));
@@ -280,7 +283,7 @@ impl Follower {
         let failure = if !reported.is_empty() && reported.first() != launcher.before.as_ref() {
             if reported[0]["event"] == "started" {
                 self.started = reported.into_iter().next();
-                self.prism = self.launcher.take().map(|launcher| launcher.process);
+                self.left = self.launcher.take().map(|launcher| launcher.process);
                 self.last_seen = Instant::now();
                 events.push(Event::Stage("Java started".into()));
                 return true;
@@ -296,7 +299,8 @@ impl Follower {
                 return false;
             }
             format!(
-                "The open Prism Launcher did not start the game{}",
+                "{} did not start the game{}",
+                self.name,
                 prism_warnings(&self.log)
             )
         } else {
@@ -307,7 +311,8 @@ impl Follower {
                 }
                 Ok(None) => return false,
                 _ => format!(
-                    "Prism Launcher gave up before starting the game{}",
+                    "{} gave up before starting the game{}",
+                    self.name,
                     prism_warnings(&self.log)
                 ),
             }

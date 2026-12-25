@@ -119,6 +119,9 @@ pub fn write(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
 pub struct Settings {
     pub recent: Vec<PathBuf>,
     pub prism: Option<PathBuf>,
+    /// `prism`, `own`, or nothing to choose by itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<String>,
 }
 
 impl Settings {
@@ -143,6 +146,15 @@ impl Settings {
         settings.recent.insert(0, root.to_owned());
         settings.recent.truncate(10);
         settings.save()
+    }
+
+    /// Whether the IDE starts the game itself: if asked, or without Prism.
+    pub fn uses_own_launcher(&self) -> bool {
+        match self.launcher.as_deref() {
+            Some("own") => true,
+            Some("prism") => false,
+            _ => self.prism().is_err() && crate::account::client().is_some(),
+        }
     }
 
     pub fn prism(&self) -> Result<PathBuf> {

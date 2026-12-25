@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context as _, Result, bail};
@@ -13,9 +14,10 @@ use walkdir::WalkDir;
 
 use crate::{
     Progress,
+    archive::Extracted,
     git::Repository,
     jar, modrinth,
-    pack::{CurseForge, Entry, File, Loader, Lock, Manifest, Modrinth, slug},
+    pack::{CurseForge, Entry, File, Loader, Lock, Manifest, Modrinth, Side, slug},
     paths,
     prism::{loader_uid, read_settings},
     project::{Project, Rules},
@@ -28,6 +30,8 @@ pub enum Kind {
     CurseForge,
     ModrinthApp,
     Folder,
+    ModrinthArchive,
+    CurseForgeArchive,
 }
 
 impl Kind {
@@ -37,6 +41,8 @@ impl Kind {
             Kind::CurseForge => "CurseForge",
             Kind::ModrinthApp => "Modrinth App",
             Kind::Folder => "Folder",
+            Kind::ModrinthArchive => "Modrinth archive",
+            Kind::CurseForgeArchive => "CurseForge archive",
         }
     }
 }
@@ -50,6 +56,38 @@ pub struct Source {
     /// `mods` is left empty until the import.
     pub manifest: Manifest,
     known: HashMap<String, Known>,
+    /// Files that an archive only names.
+    pub listed: Vec<Listed>,
+    /// Sides told by an archive, by path.
+    pub(crate) sides: HashMap<String, Side>,
+    /// What to tell the user about an archive.
+    pub notes: Vec<String>,
+    /// Folder of an archive, deleted with the last copy of this.
+    pub(crate) extracted: Option<Arc<Extracted>>,
+}
+
+impl Source {
+    pub(crate) fn new(kind: Kind, game: PathBuf, manifest: Manifest) -> Self {
+        Self {
+            kind,
+            game,
+            manifest,
+            known: HashMap::new(),
+            listed: Vec::new(),
+            sides: HashMap::new(),
+            notes: Vec::new(),
+            extracted: None,
+        }
+    }
+}
+
+/// A file to download, whose origin and hashes are known.
+#[derive(Clone, Debug)]
+pub struct Listed {
+    pub name: String,
+    pub file: File,
+    pub optional: bool,
+    pub side: Option<Side>,
 }
 
 /// What the launcher knows about a file, by name.
@@ -288,19 +326,16 @@ pub fn detect(folder: &Path) -> Result<Source> {
                 folder.display()
             );
         }
-        Source {
-            kind: if modrinth {
-                Kind::ModrinthApp
-            } else {
-                Kind::Folder
-            },
-            manifest: Manifest {
-                name: folder_name(&folder),
-                ..Manifest::default()
-            },
-            known: HashMap::new(),
-            game,
-        }
+        let kind = if modrinth {
+            Kind::ModrinthApp
+        } else {
+            Kind::Folder
+        };
+        let manifest = Manifest {
+            name: folder_name(&folder),
+            ..Manifest::default()
+        };
+        Source::new(kind, game, manifest)
     };
     if source.manifest.minecraft.is_empty() || source.manifest.loader_version.is_empty() {
         guess_versions(&mut source);
@@ -335,10 +370,6 @@ fn prism(root: &Path) -> Result<Source> {
             .find(|component| component.uid == uid)
             .map(|component| component.version.clone())
     };
-    let unsupported = ["net.minecraftforge", "org.quiltmc.quilt-loader"];
-    if let Some(uid) = unsupported.iter().find(|uid| version(uid).is_some()) {
-        bail!("This instance uses {uid}: only NeoForge and Fabric are supported");
-    }
     let settings =
         read_settings(&fs::read_to_string(root.join("instance.cfg")).unwrap_or_default());
     let setting = |key: &str| {
@@ -359,9 +390,11 @@ fn prism(root: &Path) -> Result<Source> {
         .filter(|_| setting("OverrideMemory").as_deref() == Some("true"))
         .and_then(|memory| memory.parse().ok())
         .unwrap_or_default();
-    Ok(Source {
-        kind: Kind::Prism,
-        manifest: Manifest {
+    let known = prism_index(&game);
+    let source = Source::new(
+        Kind::Prism,
+        game,
+        Manifest {
             name: setting("name").unwrap_or_else(|| folder_name(root)),
             version: setting("ManagedPackVersionName")
                 .filter(|version| version.len() < 30)
@@ -382,9 +415,8 @@ fn prism(root: &Path) -> Result<Source> {
             mods: BTreeMap::new(),
             notes: BTreeMap::new(),
         },
-        known: prism_index(&game),
-        game,
-    })
+    );
+    Ok(Source { known, ..source })
 }
 
 fn prism_index(game: &Path) -> HashMap<String, Known> {
@@ -506,7 +538,7 @@ fn curseforge(folder: &Path) -> Result<Source> {
     let loader = match Loader::parse(loader) {
         Some(loader) => loader,
         None if loader.is_empty() => Loader::default(),
-        None => bail!("This instance uses {loader}: only NeoForge and Fabric are supported"),
+        None => bail!("This instance uses {loader}, which is not supported"),
     };
     let minecraft = instance.game_version.unwrap_or_default();
     let loader_version = parts.next().unwrap_or_default();
@@ -536,10 +568,10 @@ fn curseforge(folder: &Path) -> Result<Source> {
             known.insert(format!("{folder}/{name}"), found.clone());
         }
     }
-    Ok(Source {
-        kind: Kind::CurseForge,
-        game: folder.to_owned(),
-        manifest: Manifest {
+    let source = Source::new(
+        Kind::CurseForge,
+        folder.to_owned(),
+        Manifest {
             name: instance.name.unwrap_or_else(|| folder_name(folder)),
             loader_version: loader_version.to_owned(),
             memory: instance
@@ -554,8 +586,8 @@ fn curseforge(folder: &Path) -> Result<Source> {
             loader,
             ..Manifest::default()
         },
-        known,
-    })
+    );
+    Ok(Source { known, ..source })
 }
 
 /// The log of the last run names the versions, when no launcher does.
@@ -575,10 +607,20 @@ fn guess_versions(source: &mut Source) {
         manifest.loader = Loader::NeoForge;
         manifest.loader_version = version;
         manifest.minecraft = after("--fml.mcVersion, ").unwrap_or_default();
-    } else if let Some(version) = after("with Fabric Loader ") {
-        manifest.loader = Loader::Fabric;
+    } else if let Some(version) = after("--fml.forgeVersion, ") {
+        manifest.loader = Loader::Forge;
         manifest.loader_version = version;
-        manifest.minecraft = after("Loading Minecraft ").unwrap_or_default();
+        manifest.minecraft = after("--fml.mcVersion, ").unwrap_or_default();
+    }
+    for (loader, marker) in [
+        (Loader::Fabric, "with Fabric Loader "),
+        (Loader::Quilt, "with Quilt Loader "),
+    ] {
+        if let Some(version) = after(marker) {
+            manifest.loader = loader;
+            manifest.loader_version = version;
+            manifest.minecraft = after("Loading Minecraft ").unwrap_or_default();
+        }
     }
 }
 
@@ -615,8 +657,10 @@ pub fn survey(source: Source) -> Survey {
             classify(&path)
         };
         let list = if package { &mut packages } else { &mut files };
+        // Nothing is in an archive by accident.
+        let is_chosen = source.extracted.is_some() && reason == Reason::Unknown;
         list.push(Candidate {
-            included: reason == Reason::Content,
+            included: reason == Reason::Content || is_chosen,
             path,
             size,
             reason,
@@ -767,8 +811,16 @@ fn read_package(source: &Source, store: &Store, candidate: &Candidate) -> Result
             modrinth: known.and_then(|known| known.modrinth.clone()),
             curseforge: known.and_then(|known| known.curseforge.clone()),
             path,
+            ..File::default()
         },
     })
+}
+
+fn free_key(lock: &Lock, base: &str) -> String {
+    std::iter::once(base.to_owned())
+        .chain((2..).map(|number| format!("{base}-{number}")))
+        .find(|key| !lock.files.contains_key(key))
+        .unwrap()
 }
 
 /// Creates the project, with its first saved version.
@@ -835,19 +887,34 @@ pub fn create(
             name if name.is_empty() => "file".into(),
             name => name,
         });
-        let key = std::iter::once(base.clone())
-            .chain((2..).map(|number| format!("{base}-{number}")))
-            .find(|key| !lock.files.contains_key(key))
-            .unwrap();
+        let key = free_key(&lock, &base);
         manifest.mods.insert(
             key.clone(),
             Entry {
                 name: package.name,
                 disabled: package.disabled,
+                side: source.sides.get(&package.file.path).copied(),
                 ..Entry::default()
             },
         );
         lock.files.insert(key, package.file);
+    }
+    for listed in &source.listed {
+        let base = match slug(&listed.name) {
+            name if name.is_empty() => "file".into(),
+            name => name,
+        };
+        let key = free_key(&lock, &base);
+        manifest.mods.insert(
+            key.clone(),
+            Entry {
+                name: listed.name.clone(),
+                optional: listed.optional,
+                side: listed.side,
+                ..Entry::default()
+            },
+        );
+        lock.files.insert(key, listed.file.clone());
     }
 
     let project = Project::create(root, manifest, lock, default_rules())?;
@@ -880,7 +947,9 @@ pub fn create(
     Ok(Imported {
         modrinth: count(|file| file.modrinth.is_some()),
         curseforge: count(|file| file.modrinth.is_none() && file.curseforge.is_some()),
-        local: count(|file| file.modrinth.is_none() && file.curseforge.is_none()),
+        local: count(|file| {
+            file.modrinth.is_none() && file.curseforge.is_none() && file.github.is_none()
+        }),
         offline,
         project,
     })

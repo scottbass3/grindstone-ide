@@ -1,4 +1,4 @@
-//! Instances in the format of Prism Launcher, the only launcher used for now.
+//! Instances in the format of Prism Launcher.
 
 use std::{
     fs,
@@ -18,6 +18,7 @@ use crate::{
 /// Everything the tool adds to an instance, outside the game folder.
 pub const OWN_FOLDER: &str = "grindstone";
 
+#[derive(Clone)]
 pub struct Prism {
     pub root: PathBuf,
     settings: Vec<(String, String)>,
@@ -101,7 +102,7 @@ fn write_settings(text: &str, values: &[(&str, &str)]) -> String {
     lines.join("\n") + "\n"
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty() && !id.starts_with('.') && !id.contains(['/', '\\', ':', '\0'])
 }
 
@@ -128,74 +129,11 @@ impl Prism {
             .join(self.setting("InstanceDir").unwrap_or("instances"))
     }
 
-    pub fn instance(&self, id: &str) -> Result<PathBuf> {
-        if !valid_id(id) {
-            bail!("invalid instance name: {id:?}");
-        }
-        Ok(self.instances_folder().join(id))
-    }
-
     pub fn log(&self) -> PathBuf {
         self.root.join("logs/PrismLauncher-0.log")
     }
 
-    /// Creates an empty instance for a project and returns its ID.
-    pub fn create(&self, manifest: &Manifest, project: &Path) -> Result<String> {
-        self.create_named(manifest, project, "Grindstone")
-    }
-
-    pub(crate) fn create_named(
-        &self,
-        manifest: &Manifest,
-        project: &Path,
-        purpose: &str,
-    ) -> Result<String> {
-        let base: String = manifest
-            .name
-            .chars()
-            .map(|c| {
-                if c.is_alphanumeric() || " -_".contains(c) {
-                    c
-                } else {
-                    '-'
-                }
-            })
-            .collect();
-        let base = format!("{} ({purpose})", base.trim());
-        let id = std::iter::once(base.clone())
-            .chain((2..).map(|number| format!("{base} {number}")))
-            .find(|id| !self.instances_folder().join(id).exists())
-            .unwrap();
-        // Prism watches its instance folder: the instance must appear there complete.
-        let staging = self.root.join(format!(".grindstone-{id}"));
-        if staging.exists() {
-            fs::remove_dir_all(&staging)?;
-        }
-        fs::create_dir_all(staging.join("minecraft"))?;
-        fs::create_dir_all(staging.join(OWN_FOLDER))?;
-        fs::write(
-            staging.join(OWN_FOLDER).join("project"),
-            project.to_string_lossy().as_bytes(),
-        )?;
-        self.write_files(&staging, &id, manifest)?;
-        fs::create_dir_all(self.instances_folder())?;
-        fs::rename(&staging, self.instance(&id)?)?;
-        Ok(id)
-    }
-
-    /// The instance of a project, unless it was deleted or belongs to something else.
-    pub fn owned(&self, id: &str, project: &Path) -> Option<PathBuf> {
-        let folder = self.instance(id).ok()?;
-        let owner = fs::read_to_string(folder.join(OWN_FOLDER).join("project")).ok()?;
-        (Path::new(owner.trim_end()) == project).then_some(folder)
-    }
-
-    /// Follows changes of version, loader and memory.
-    pub fn update(&self, id: &str, manifest: &Manifest) -> Result<()> {
-        self.write_files(&self.instance(id)?, id, manifest)
-    }
-
-    fn write_files(&self, folder: &Path, id: &str, manifest: &Manifest) -> Result<()> {
+    pub(crate) fn write_files(&self, folder: &Path, id: &str, manifest: &Manifest) -> Result<()> {
         let path = folder.join("mmc-pack.json");
         let current: Value = fs::read_to_string(&path)
             .ok()
@@ -287,8 +225,11 @@ impl Prism {
                 let version = required["equals"]
                     .as_str()
                     .or(required["suggests"].as_str())
-                    // Fabric's mappings are versioned like the game.
-                    .or((uid == "net.fabricmc.intermediary").then_some(&manifest.minecraft));
+                    // Mappings are versioned like the game.
+                    .or(
+                        matches!(uid, "net.fabricmc.intermediary" | "org.quiltmc.hashed")
+                            .then_some(&manifest.minecraft),
+                    );
                 let Some(version) = version else { continue };
                 match list.iter().find(|(known, _)| known == uid) {
                     None => list.push((uid.to_owned(), version.to_owned())),
@@ -338,6 +279,8 @@ pub fn loader_uid(loader: Loader) -> &'static str {
     match loader {
         Loader::NeoForge => "net.neoforged",
         Loader::Fabric => "net.fabricmc.fabric-loader",
+        Loader::Forge => "net.minecraftforge",
+        Loader::Quilt => "org.quiltmc.quilt-loader",
     }
 }
 

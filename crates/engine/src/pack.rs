@@ -13,16 +13,40 @@ pub enum Loader {
     #[default]
     NeoForge,
     Fabric,
+    Forge,
+    Quilt,
 }
 
 impl Loader {
-    pub const ALL: [Loader; 2] = [Loader::NeoForge, Loader::Fabric];
+    pub const ALL: [Loader; 4] = [
+        Loader::NeoForge,
+        Loader::Fabric,
+        Loader::Forge,
+        Loader::Quilt,
+    ];
 
     /// Name used by Modrinth and by our own files.
     pub fn id(self) -> &'static str {
         match self {
             Loader::NeoForge => "neoforge",
             Loader::Fabric => "fabric",
+            Loader::Forge => "forge",
+            Loader::Quilt => "quilt",
+        }
+    }
+
+    /// Whether versions and metadata follow the conventions of Fabric.
+    pub fn is_like_fabric(self) -> bool {
+        matches!(self, Loader::Fabric | Loader::Quilt)
+    }
+
+    /// Loaders whose mods it runs, its own first.
+    pub fn runs(self) -> &'static [Loader] {
+        match self {
+            Loader::NeoForge => &[Loader::NeoForge],
+            Loader::Fabric => &[Loader::Fabric],
+            Loader::Forge => &[Loader::Forge],
+            Loader::Quilt => &[Loader::Quilt, Loader::Fabric],
         }
     }
 
@@ -38,6 +62,8 @@ impl fmt::Display for Loader {
         f.write_str(match self {
             Loader::NeoForge => "NeoForge",
             Loader::Fabric => "Fabric",
+            Loader::Forge => "Forge",
+            Loader::Quilt => "Quilt",
         })
     }
 }
@@ -102,6 +128,9 @@ pub struct Publish {
     pub modrinth: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub curseforge: Option<u32>,
+    /// `owner/name` of the repository that has the releases.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github: Option<String>,
 }
 
 impl std::fmt::Display for Publish {
@@ -110,7 +139,11 @@ impl std::fmt::Display for Publish {
         let curseforge = self
             .curseforge
             .map_or("nothing".into(), |id| id.to_string());
-        write!(f, "{modrinth} on Modrinth and {curseforge} on CurseForge")
+        write!(f, "{modrinth} on Modrinth and {curseforge} on CurseForge")?;
+        match &self.github {
+            Some(repository) => write!(f, ", releases in {repository}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -187,6 +220,17 @@ pub struct File {
     pub modrinth: Option<Modrinth>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curseforge: Option<CurseForge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<GitHub>,
+}
+
+/// A file attached to a release.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHub {
+    /// `owner/name`.
+    pub repository: String,
+    pub release: String,
+    pub url: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,17 +260,23 @@ impl File {
 
     /// Page where the file can be found by hand.
     pub fn page(&self) -> Option<String> {
-        match (&self.modrinth, &self.curseforge) {
-            (Some(source), _) => Some(format!(
+        if let Some(source) = &self.modrinth {
+            return Some(format!(
                 "https://modrinth.com/project/{}/version/{}",
                 source.project, source.version
-            )),
-            (None, Some(source)) => Some(format!(
+            ));
+        }
+        if let Some(source) = &self.curseforge {
+            return Some(format!(
                 "https://www.curseforge.com/projects/{}",
                 source.project
-            )),
-            (None, None) => None,
+            ));
         }
+        let source = self.github.as_ref()?;
+        Some(format!(
+            "https://github.com/{}/releases/tag/{}",
+            source.repository, source.release
+        ))
     }
 }
 

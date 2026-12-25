@@ -260,6 +260,8 @@ fn modrinth(
     let loader = match manifest.loader {
         Loader::NeoForge => "neoforge",
         Loader::Fabric => "fabric-loader",
+        Loader::Forge => "forge",
+        Loader::Quilt => "quilt-loader",
     };
     let index = json!({
         "formatVersion": 1,

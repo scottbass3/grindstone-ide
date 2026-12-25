@@ -3,7 +3,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
-    path::Path,
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
@@ -16,9 +15,9 @@ use crate::{
     Progress,
     jar::{self, Jar, Kind, Mod},
     lab::{self, End, Goal, Lab},
+    launcher::Launcher,
     pack::Loader,
     paths,
-    prism::Prism,
     problems::{CONNECTOR, plain},
     project::Project,
     run::Outcome,
@@ -126,7 +125,7 @@ fn needs(project: &Project, jars: &HashMap<String, Arc<Jar>>) -> BTreeMap<String
     let read_by_the_game = |jar: &Jar| -> Vec<Mod> {
         let native: Vec<Mod> = jar.mods_for(loader).cloned().collect();
         if native.is_empty() {
-            jar.mods.clone()
+            jar.for_connector().cloned().collect()
         } else {
             native
         }
@@ -394,7 +393,7 @@ impl Search {
         &mut self,
         project: &Project,
         store: &Store,
-        prism: &Path,
+        launcher: Launcher,
         extra: &[String],
         cancel: &AtomicBool,
         progress: Progress,
@@ -412,7 +411,7 @@ impl Search {
         if !project.missing(store).is_empty() {
             bail!("Get the missing files of the pack first");
         }
-        let lab = Lab::create(project, Prism::open(prism)?)?;
+        let lab = Lab::create(project, launcher)?;
         let verdict = self.try_in(&lab, project, store, extra, cancel, progress);
         let removed = lab.remove();
         let verdict = verdict?;

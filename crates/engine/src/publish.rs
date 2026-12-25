@@ -6,9 +6,7 @@ use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::{
-    Progress, http, modrinth, pack::Loader, project::Project, rights::Target, secrets::Secret,
-};
+use crate::{Progress, http, modrinth, project::Project, rights::Target, secrets::Secret};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Channel {
@@ -192,10 +190,7 @@ fn to_curseforge(
     let manifest = &project.manifest;
     let headers = [("X-Api-Token", token)];
     let known: Vec<GameVersion> = http::get(&curseforge_url("/game/versions"), &headers)?;
-    let loader = match manifest.loader {
-        Loader::NeoForge => "NeoForge",
-        Loader::Fabric => "Fabric",
-    };
+    let loader = manifest.loader.to_string();
     let find = |name: &str| -> Vec<u32> {
         let same = known.iter().filter(|found| found.name == name);
         same.map(|found| found.id).collect()
@@ -204,7 +199,7 @@ fn to_curseforge(
     if versions.is_empty() {
         bail!("CurseForge does not know Minecraft {}", manifest.minecraft);
     }
-    versions.extend(find(loader));
+    versions.extend(find(&loader));
 
     let url = curseforge_url(&format!("/projects/{destination}/upload-file"));
     let send = |path: &Path, data: serde_json::Value| -> Result<Created> {

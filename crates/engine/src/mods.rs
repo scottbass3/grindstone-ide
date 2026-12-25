@@ -13,7 +13,7 @@ use anyhow::{Context as _, Result, bail};
 use rayon::prelude::*;
 
 use crate::{
-    Progress, curseforge, http,
+    Progress, curseforge, github, http,
     jar::{Inspector, Jar, Kind},
     modrinth,
     pack::{self, CurseForge, Entry, File},
@@ -57,7 +57,9 @@ pub fn fetch(project: &Project, store: &Store, progress: Progress) -> Result<Vec
     }
     let on_curseforge: Vec<u32> = missing
         .iter()
-        .filter(|(_, file)| file.modrinth.is_none() && !urls.contains_key(&file.sha512))
+        .filter(|(_, file)| {
+            file.modrinth.is_none() && file.github.is_none() && !urls.contains_key(&file.sha512)
+        })
         .filter_map(|(_, file)| file.curseforge.as_ref().map(|source| source.file))
         .collect();
     let mut curseforge_reason = None;
@@ -98,7 +100,8 @@ pub fn fetch(project: &Project, store: &Store, progress: Progress) -> Result<Vec
             .modrinth
             .as_ref()
             .map(|source| &source.url)
-            .or_else(|| urls.get(&file.sha512));
+            .or_else(|| urls.get(&file.sha512))
+            .or(file.github.as_ref().map(|source| &source.url));
         let reason = match (url, &file.curseforge) {
             (Some(url), _) => download(store, url, file)
                 .err()
@@ -234,10 +237,44 @@ pub struct Found {
 pub enum Source {
     Modrinth(String),
     CurseForge(u32),
+    /// A file of a release.
+    GitHub {
+        repository: String,
+        release: String,
+        asset: Box<github::Asset>,
+    },
 }
 
-/// Modrinth first, then CurseForge if the user gave a key.
+/// Files of the release at this address, or of the latest one of the repository.
+fn on_github(project: &Project, address: &str) -> Result<Vec<Found>> {
+    let (repository, release) = github::release(address)?;
+    let manifest = &project.manifest;
+    let files = github::candidates(&release, manifest.loader, &manifest.minecraft, None);
+    if files.is_empty() {
+        bail!(
+            "The release {} of {repository} has no mod for {}",
+            release.tag_name,
+            manifest.loader
+        );
+    }
+    let found = files.into_iter().map(|asset| Found {
+        name: asset.name.clone(),
+        description: format!("Release {} of {repository}, on GitHub", release.tag_name),
+        source: Source::GitHub {
+            repository: repository.clone(),
+            release: release.tag_name.clone(),
+            asset: Box::new(asset.clone()),
+        },
+    });
+    Ok(found.collect())
+}
+
+/// Modrinth first, then CurseForge if there is a key. The address of a repository of GitHub
+/// gives the files of its releases.
 pub fn search(project: &Project, query: &str) -> Result<Vec<Found>> {
+    if query.trim().starts_with("https://github.com/") {
+        return on_github(project, query);
+    }
     let manifest = &project.manifest;
     let mut found: Vec<Found> = modrinth::search(query, &manifest.minecraft, manifest.loader)?
         .into_iter()
@@ -310,7 +347,7 @@ fn modrinth_file(store: &Store, folder: &str, version: &modrinth::Version) -> Re
         sha1: source.hashes.sha1.clone(),
         sha512: source.hashes.sha512.clone(),
         modrinth: Some(version.source(source)),
-        curseforge: None,
+        ..File::default()
     };
     crate::paths::safe(&file.path)?;
     if !store.has(&file) {
@@ -343,11 +380,11 @@ fn curseforge_file(store: &Store, found: &curseforge::File) -> Result<File> {
         size: hashes.size,
         sha1: hashes.sha1,
         sha512: hashes.sha512,
-        modrinth: None,
         curseforge: Some(CurseForge {
             project: found.mod_id,
             file: found.id,
         }),
+        ..File::default()
     })
 }
 
@@ -371,6 +408,23 @@ pub fn add(
                 .with_context(|| format!("No version for Minecraft {minecraft} and {loader}"))?;
             progress(0, 1, &found.file_name);
             let file = curseforge_file(store, found)?;
+            added.push(add_entry(&mut changed, store, None, file));
+        }
+        Source::GitHub {
+            repository,
+            release,
+            asset,
+        } => {
+            progress(0, 1, &asset.name);
+            let file = github::receive(store, repository, release, asset)?;
+            if let Some((key, _)) = changed
+                .lock
+                .files
+                .iter()
+                .find(|(_, known)| known.sha512 == file.sha512 || known.path == file.path)
+            {
+                bail!("{} is already in the pack", changed.manifest.mods[key].name);
+            }
             added.push(add_entry(&mut changed, store, None, file));
         }
     }
@@ -576,6 +630,42 @@ pub struct Available {
 enum Target {
     Modrinth(Box<modrinth::Version>),
     CurseForge(Box<curseforge::File>),
+    GitHub(String, String, Box<github::Asset>),
+}
+
+impl Available {
+    /// `None` when the file would stay the same.
+    pub(crate) fn modrinth(
+        key: &str,
+        name: String,
+        file: &File,
+        version: &modrinth::Version,
+    ) -> Option<Self> {
+        let new = version.file()?;
+        if version.id == file.modrinth.as_ref()?.version || new.hashes.sha512 == file.sha512 {
+            return None;
+        }
+        Some(Self {
+            key: key.to_owned(),
+            name,
+            from: file.file_name().to_owned(),
+            to: match version.version_type.as_str() {
+                "alpha" | "beta" => format!("{} ({})", new.filename, version.version_type),
+                _ => new.filename.clone(),
+            },
+            target: Target::Modrinth(Box::new(version.clone())),
+        })
+    }
+
+    pub(crate) fn curseforge(key: &str, name: String, file: &File, new: &curseforge::File) -> Self {
+        Self {
+            key: key.to_owned(),
+            name,
+            from: file.file_name().to_owned(),
+            to: new.file_name.clone(),
+            target: Target::CurseForge(Box::new(new.clone())),
+        }
+    }
 }
 
 /// Newer versions of the mods. Files only known by CurseForge need a key.
@@ -603,22 +693,7 @@ pub fn updates(project: &Project) -> Result<Vec<Available>> {
     let mut found: Vec<Available> = mods
         .iter()
         .filter_map(|(key, file)| {
-            let version = latest.get(&file.sha512)?;
-            let new = version.file()?;
-            let current = file.modrinth.as_ref()?;
-            if version.id == current.version || new.hashes.sha512 == file.sha512 {
-                return None;
-            }
-            Some(Available {
-                key: (*key).clone(),
-                name: name(key),
-                from: file.file_name().to_owned(),
-                to: match version.version_type.as_str() {
-                    "alpha" | "beta" => format!("{} ({})", new.filename, version.version_type),
-                    _ => new.filename.clone(),
-                },
-                target: Target::Modrinth(Box::new(version.clone())),
-            })
+            Available::modrinth(key, name(key), file, latest.get(&file.sha512)?)
         })
         .collect();
     if let Some(client) = curseforge::Client::open() {
@@ -630,26 +705,54 @@ pub fn updates(project: &Project) -> Result<Vec<Available>> {
             if let Some(new) = curseforge::preferred(&versions)
                 && new.id > source.file
             {
-                found.push(Available {
-                    key: (*key).clone(),
-                    name: name(key),
-                    from: file.file_name().to_owned(),
-                    to: new.file_name.clone(),
-                    target: Target::CurseForge(Box::new(new.clone())),
-                });
+                found.push(Available::curseforge(key, name(key), file, new));
             }
+        }
+    }
+    for (key, file) in &mods {
+        let (Some(source), None) = (&file.github, &file.modrinth) else {
+            continue;
+        };
+        // A repository that is gone must not hide the other updates.
+        let Ok((repository, release)) = github::release(&source.repository) else {
+            continue;
+        };
+        if release.tag_name == source.release {
+            continue;
+        }
+        let files = github::candidates(&release, loader, minecraft, Some(file.file_name()));
+        if let [asset] = files[..] {
+            found.push(Available {
+                key: (*key).clone(),
+                name: name(key),
+                from: file.file_name().to_owned(),
+                to: asset.name.clone(),
+                target: Target::GitHub(
+                    repository,
+                    release.tag_name.clone(),
+                    Box::new(asset.clone()),
+                ),
+            });
         }
     }
     found.sort_by_key(|update| update.name.to_lowercase());
     Ok(found)
 }
 
+/// Downloads what an update brings.
+pub(crate) fn file_of(store: &Store, update: &Available) -> Result<File> {
+    match &update.target {
+        Target::Modrinth(version) => modrinth_file(store, "mods", version),
+        Target::CurseForge(found) => curseforge_file(store, found),
+        Target::GitHub(repository, release, asset) => {
+            github::receive(store, repository, release, asset)
+        }
+    }
+}
+
 /// Replaces a file of the lock, whose entry keeps its key and its note.
 pub fn update(project: &mut Project, store: &Store, update: &Available) -> Result<()> {
-    let file = match &update.target {
-        Target::Modrinth(version) => modrinth_file(store, "mods", version)?,
-        Target::CurseForge(found) => curseforge_file(store, found)?,
-    };
+    let file = file_of(store, update)?;
     if !project.manifest.mods.contains_key(&update.key) {
         bail!("no mod named {}", update.key);
     }

@@ -11,9 +11,9 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{
     git::Repository,
+    launcher::Launcher,
     pack::slug,
     paths,
-    prism::Prism,
     project::Project,
     run::{self, Instance},
 };
@@ -45,7 +45,7 @@ pub fn open(project: &Project, branch: &str) -> Result<PathBuf> {
 }
 
 /// Deletes a copy and its instance, with the worlds in it. The branch stays.
-pub fn close(project: &Project, prism: Option<&Prism>) -> Result<()> {
+pub fn close(project: &Project, launcher: Option<&Launcher>) -> Result<()> {
     if project.local.trial.is_none() || !project.root.starts_with(library().canonicalize()?) {
         bail!("This project is not a copy made to try a branch");
     }
@@ -53,7 +53,7 @@ pub fn close(project: &Project, prism: Option<&Prism>) -> Result<()> {
     if !repository.changes()?.is_empty() {
         bail!("Save a version of the changes of this copy first");
     }
-    let instance = prism.and_then(|prism| Instance::find(project, prism));
+    let instance = launcher.and_then(|launcher| Instance::find(project, launcher));
     if let Some(instance) = &instance {
         if run::running(&instance.folder).is_some() {
             bail!("Close the game first");

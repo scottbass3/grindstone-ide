@@ -213,9 +213,12 @@ fn included(target: Target, permission: &Permission, license: &str) -> (Verdict,
 
 /// Address in a Modrinth pack. Its format only allows a few hosts.
 pub fn modrinth_url(file: &File) -> Option<&str> {
-    let url = &file.modrinth.as_ref()?.url;
-    let is_valid = url.starts_with("https://cdn.modrinth.com/")
-        && url.bytes().all(|byte| byte.is_ascii_graphic());
+    let (url, host) = match (&file.modrinth, &file.github) {
+        (Some(source), _) => (&source.url, "https://cdn.modrinth.com/"),
+        (None, Some(source)) => (&source.url, "https://github.com/"),
+        (None, None) => return None,
+    };
+    let is_valid = url.starts_with(host) && url.bytes().all(|byte| byte.is_ascii_graphic());
     is_valid.then_some(url)
 }
 
@@ -246,11 +249,13 @@ pub fn check(
                 included,
             };
             if is_linked(file, target) {
-                return right(
-                    Verdict::Compliant,
-                    format!("Downloaded from {target}"),
-                    false,
-                );
+                let from_github = target == Target::Modrinth && file.modrinth.is_none();
+                let reason = if from_github {
+                    "Downloaded from GitHub, which Modrinth accepts".into()
+                } else {
+                    format!("Downloaded from {target}")
+                };
+                return right(Verdict::Compliant, reason, false);
             }
             if !store.has(file) {
                 let reason = "This file has to be included, but it is not on this computer";

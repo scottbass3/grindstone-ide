@@ -51,12 +51,18 @@ const PERSONAL: &[&str] = &["kubejs/config/web_server.json"];
 pub struct Local {
     pub prism: Option<PathBuf>,
     pub instance: Option<String>,
+    /// The one of the IDE's launcher.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub own_instance: Option<String>,
     /// Branch that this copy of the project was made to try.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trial: Option<String>,
     /// Variant that this folder shows the result of.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
+    /// Folder of the server that receives the pack, here or through SSH.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deploy: Option<String>,
 }
 
 fn matches(rule: &str, path: &str) -> bool {
@@ -134,6 +140,12 @@ pub fn files(root: &Path) -> Vec<String> {
         .collect();
     found.sort();
     found
+}
+
+impl Local {
+    pub fn has_instance(&self) -> bool {
+        self.instance.is_some() || self.own_instance.is_some()
+    }
 }
 
 impl Project {

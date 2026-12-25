@@ -8,8 +8,36 @@ use crate::{http, pack::Loader, secrets::Secret};
 
 const MINECRAFT: u32 = 432;
 
+/// The key of official builds, which must never be in the repository.
+const OWN_KEY: Option<&str> = option_env!("GRINDSTONE_CURSEFORGE_KEY");
+
+/// The key of the user, or the one of this build.
 pub fn key() -> Option<String> {
-    Secret::CurseForgeKey.read()
+    let own = OWN_KEY.filter(|key| !key.is_empty());
+    Secret::CurseForgeKey
+        .read()
+        .or_else(|| own.map(str::to_owned))
+}
+
+pub fn has_own_key() -> bool {
+    OWN_KEY.is_some_and(|key| !key.is_empty())
+}
+
+fn url(path: &str) -> String {
+    let base = std::env::var("GRINDSTONE_CURSEFORGE");
+    format!(
+        "{}{path}",
+        base.unwrap_or("https://api.curseforge.com/v1".into())
+    )
+}
+
+fn loader_number(loader: Loader) -> u32 {
+    match loader {
+        Loader::Forge => 1,
+        Loader::Fabric => 4,
+        Loader::Quilt => 5,
+        Loader::NeoForge => 6,
+    }
 }
 
 /// An empty key removes the current one.
@@ -74,7 +102,7 @@ impl Client {
         let mut found = Vec::new();
         for ids in ids.chunks(500) {
             let answer: Data<Vec<File>> = http::post(
-                "https://api.curseforge.com/v1/mods/files",
+                &url("/mods/files"),
                 &self.headers(),
                 &json!({ "fileIds": ids }),
             )?;
@@ -83,41 +111,60 @@ impl Client {
         Ok(found)
     }
 
+    pub fn projects(&self, ids: &[u32]) -> Result<Vec<Project>> {
+        let mut found = Vec::new();
+        for ids in ids.chunks(500) {
+            let answer: Data<Vec<Project>> =
+                http::post(&url("/mods"), &self.headers(), &json!({ "modIds": ids }))?;
+            found.extend(answer.data);
+        }
+        Ok(found)
+    }
+
     /// Compatible files of a project, most recent first.
     pub fn versions(&self, project: u32, minecraft: &str, loader: Loader) -> Result<Vec<File>> {
-        let loader = match loader {
-            Loader::NeoForge => 6,
-            Loader::Fabric => 4,
-        };
-        let url = format!(
-            "https://api.curseforge.com/v1/mods/{project}/files?gameVersion={}&modLoaderType={loader}&pageSize=50",
+        let loader = loader_number(loader);
+        let path = format!(
+            "/mods/{project}/files?gameVersion={}&modLoaderType={loader}&pageSize=50",
             http::encode(minecraft)
         );
-        let mut answer: Data<Vec<File>> = http::get(&url, &self.headers())?;
+        let mut answer: Data<Vec<File>> = http::get(&url(&path), &self.headers())?;
         answer.data.sort_by(|a, b| b.file_date.cmp(&a.file_date));
         Ok(answer.data)
     }
 
     pub fn search(&self, query: &str, minecraft: &str, loader: Loader) -> Result<Vec<Project>> {
-        let loader = match loader {
-            Loader::NeoForge => 6,
-            Loader::Fabric => 4,
-        };
-        let url = format!(
-            "https://api.curseforge.com/v1/mods/search?gameId={MINECRAFT}&classId=6&pageSize=20&sortField=2&sortOrder=desc&gameVersion={}&modLoaderType={loader}&searchFilter={}",
+        let loader = loader_number(loader);
+        let path = format!(
+            "/mods/search?gameId={MINECRAFT}&classId=6&pageSize=20&sortField=2&sortOrder=desc&gameVersion={}&modLoaderType={loader}&searchFilter={}",
             http::encode(minecraft),
             http::encode(query)
         );
-        Ok(http::get::<Data<Vec<Project>>>(&url, &self.headers())?.data)
+        Ok(http::get::<Data<Vec<Project>>>(&url(&path), &self.headers())?.data)
     }
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Project {
     pub id: u32,
     pub name: String,
+    /// Mods, resource packs or shaders.
+    #[serde(default)]
+    pub class_id: Option<u32>,
     #[serde(default)]
     pub summary: String,
+}
+
+impl Project {
+    /// Folder of the game for its files.
+    pub fn folder(&self) -> &'static str {
+        match self.class_id {
+            Some(12) => "resourcepacks",
+            Some(6552) => "shaderpacks",
+            _ => "mods",
+        }
+    }
 }
 
 /// The most recent stable file, or the most recent one if there is none.

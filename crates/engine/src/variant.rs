@@ -17,10 +17,10 @@ use serde_json::Value;
 use crate::{
     edit::{self, Content, Document, join_key, split_key},
     jar::Inspector,
+    launcher::Launcher,
     mods,
     pack::{Lock, Manifest, Side, slug},
     paths,
-    prism::Prism,
     problems::{self, Problem, Severity},
     project::{LOCK, MANIFEST, Project, RULES, files},
     run::{self, Instance},
@@ -78,11 +78,11 @@ pub fn create(project: &Project, wanted: &str) -> Result<String> {
 }
 
 /// Deletes the differences, with the folder of the result and its instance.
-pub fn delete(project: &Project, name: &str, prism: Option<&Prism>) -> Result<()> {
+pub fn delete(project: &Project, name: &str, launcher: Option<&Launcher>) -> Result<()> {
     let result = result_folder(project, name);
     let instance = Project::open(&result)
         .ok()
-        .and_then(|result| Instance::find(&result, prism?));
+        .and_then(|result| Instance::find(&result, launcher?));
     if let Some(instance) = &instance {
         if run::running(&instance.folder).is_some() {
             bail!("Close the game first");

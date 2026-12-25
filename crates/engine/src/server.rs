@@ -18,12 +18,13 @@ use std::{
 use anyhow::{Context as _, Result, bail};
 
 use crate::{
-    Progress, crash, export, http,
+    Progress, crash, export, http, java,
     pack::{Loader, Manifest},
     paths,
     project::Project,
     side::Found,
     store::Store,
+    version::java_major,
 };
 
 const FABRIC_INSTALLER: &str = "2.0.1";
@@ -31,8 +32,26 @@ const FABRIC_INSTALLER: &str = "2.0.1";
 /// Minecraft's license, which whoever runs a server has to accept.
 pub const EULA: &str = "https://aka.ms/MinecraftEULA";
 
-fn installer_url(manifest: &Manifest) -> String {
+const QUILT_INSTALLER: &str = "0.15.1";
+
+/// Forge names its versions after the ones of the game.
+pub(crate) fn forge_version(manifest: &Manifest) -> String {
+    format!("{}-{}", manifest.minecraft, manifest.loader_version)
+}
+
+pub(crate) fn installer_url(manifest: &Manifest) -> String {
     match manifest.loader {
+        Loader::Forge => {
+            let version = forge_version(manifest);
+            format!(
+                "https://maven.minecraftforge.net/net/minecraftforge/forge/{version}/\
+                 forge-{version}-installer.jar"
+            )
+        }
+        Loader::Quilt => format!(
+            "https://maven.quiltmc.org/repository/release/org/quiltmc/quilt-installer/\
+             {QUILT_INSTALLER}/quilt-installer-{QUILT_INSTALLER}.jar"
+        ),
         Loader::NeoForge => {
             let version = &manifest.loader_version;
             format!(
@@ -49,7 +68,15 @@ fn installer_url(manifest: &Manifest) -> String {
 
 fn installer_arguments(manifest: &Manifest) -> Vec<String> {
     match manifest.loader {
-        Loader::NeoForge => vec!["--installServer".into()],
+        Loader::NeoForge | Loader::Forge => vec!["--installServer".into()],
+        Loader::Quilt => vec![
+            "install".into(),
+            "server".into(),
+            manifest.minecraft.clone(),
+            manifest.loader_version.clone(),
+            "--install-dir=.".into(),
+            "--download-server".into(),
+        ],
         Loader::Fabric => vec![
             "server".into(),
             "-mcversion".into(),
@@ -63,21 +90,31 @@ fn installer_arguments(manifest: &Manifest) -> Vec<String> {
 
 /// Exists once the loader is installed.
 fn launcher(manifest: &Manifest, windows: bool) -> String {
+    let system = if windows { "win" } else { "unix" };
+    let version = forge_version(manifest);
     match manifest.loader {
         Loader::NeoForge => format!(
-            "libraries/net/neoforged/neoforge/{}/{}_args.txt",
+            "libraries/net/neoforged/neoforge/{}/{system}_args.txt",
             manifest.loader_version,
-            if windows { "win" } else { "unix" }
         ),
+        Loader::Forge if java_major(&manifest.minecraft) > 8 => {
+            format!("libraries/net/minecraftforge/forge/{version}/{system}_args.txt")
+        }
+        Loader::Forge => format!("forge-{version}.jar"),
+        Loader::Quilt => "quilt-server-launch.jar".into(),
         Loader::Fabric => "fabric-server-launch.jar".into(),
     }
 }
 
 fn start_arguments(manifest: &Manifest, windows: bool) -> String {
     let launcher = launcher(manifest, windows);
+    // Java 8 has no files of arguments.
+    if java_major(&manifest.minecraft) <= 8 {
+        return format!("-Xmx{}M -jar {launcher}", manifest.memory);
+    }
     match manifest.loader {
-        Loader::NeoForge => format!("@user_jvm_args.txt @{launcher}"),
-        Loader::Fabric => format!("@user_jvm_args.txt -jar {launcher}"),
+        Loader::NeoForge | Loader::Forge => format!("@user_jvm_args.txt @{launcher}"),
+        Loader::Fabric | Loader::Quilt => format!("@user_jvm_args.txt -jar {launcher}"),
     }
 }
 
@@ -127,6 +164,12 @@ exec "$JAVA" {start_unix} "$@"
         loader = manifest.loader,
         version = manifest.loader_version,
     );
+    let is_old = java_major(&manifest.minecraft) <= 8;
+    let memory_file = if is_old {
+        "start.sh and start.bat"
+    } else {
+        "user_jvm_args.txt"
+    };
     let windows_path = windows.replace('/', "\\");
     let batch = format!(
         r#"@echo off
@@ -155,68 +198,45 @@ exit /b 1
     .replace('\n', "\r\n");
     let readme = format!(
         "{name} {version} - server\n\n\
-         1. Install Java 21.\n\
+         1. Install Java {java}.\n\
          2. Run start.sh on Linux or macOS, or start.bat on Windows. The first time, it \
          downloads {loader} and the Minecraft server, then stops.\n\
          3. Read Minecraft's license ({EULA}). If you accept it, write eula=true in \
          eula.txt.\n\
          4. Run the script again. Add \"nogui\" to do without the window.\n\n\
-         The memory of the server is set in user_jvm_args.txt.\n",
+         The memory of the server is set in {memory_file}.\n",
+        java = java_major(&manifest.minecraft),
         name = manifest.name,
         version = manifest.version,
         loader = manifest.loader,
     );
-    vec![
+    let mut files = vec![
         ("start.sh", shell),
         ("start.bat", batch),
         ("README.txt", readme),
-        ("user_jvm_args.txt", format!("-Xmx{memory}M\n")),
-    ]
-}
-
-fn java_name() -> &'static str {
-    if cfg!(windows) { "java.exe" } else { "java" }
-}
-
-/// Java 21, which every supported version of Minecraft runs with.
-pub fn java(prism: Option<&Path>) -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("GRINDSTONE_JAVA") {
-        return Ok(path.into());
+    ];
+    if !is_old {
+        files.push(("user_jvm_args.txt", format!("-Xmx{memory}M\n")));
     }
-    let is_21 = |home: &Path| {
-        fs::read_to_string(home.join("release"))
-            .is_ok_and(|text| text.contains("JAVA_VERSION=\"21"))
-    };
-    let homes = prism
-        .and_then(|prism| fs::read_dir(prism.join("java")).ok())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .chain(std::env::var_os("JAVA_HOME").map(PathBuf::from));
-    for home in homes {
-        let bin = home.join("bin").join(java_name());
-        if is_21(&home) && bin.exists() {
-            return Ok(bin);
-        }
-    }
-    let version = Command::new(java_name()).arg("-version").output();
-    if version.is_ok_and(|found| String::from_utf8_lossy(&found.stderr).contains("\"21")) {
-        return Ok(java_name().into());
-    }
-    bail!("Java 21 was not found on this computer: Prism Launcher can install it")
+    files
 }
 
 /// The installer kept by Prism, or a fresh one.
-fn installer(manifest: &Manifest, prism: Option<&Path>, target: &Path) -> Result<()> {
-    if manifest.loader == Loader::NeoForge
-        && let Some(prism) = prism
-    {
+pub(crate) fn installer(manifest: &Manifest, prism: Option<&Path>, target: &Path) -> Result<()> {
+    if let Some(prism) = prism {
         let version = &manifest.loader_version;
-        let known = prism.join(format!(
-            "libraries/net/neoforged/neoforge/{version}/neoforge-{version}-installer.jar"
-        ));
-        if known.is_file() {
+        let known = prism.join(match manifest.loader {
+            Loader::NeoForge => format!(
+                "libraries/net/neoforged/neoforge/{version}/neoforge-{version}-installer.jar"
+            ),
+            _ => {
+                let version = forge_version(manifest);
+                format!(
+                    "libraries/net/minecraftforge/forge/{version}/forge-{version}-installer.jar"
+                )
+            }
+        });
+        if matches!(manifest.loader, Loader::NeoForge | Loader::Forge) && known.is_file() {
             fs::copy(known, target)?;
             return Ok(());
         }
@@ -388,7 +408,7 @@ pub fn test(
             manifest.mods[key].name
         );
     }
-    let java = java(options.prism)?;
+    let java = java::find(java_major(&manifest.minecraft), options.prism)?;
     let loader = install(manifest, &java, options.prism, cancel, progress)?;
 
     let folder = project.state().join("server");
@@ -506,6 +526,17 @@ mod tests {
         for (name, text) in &scripts {
             assert!(*name == "README.txt" || !text.contains("eula"), "{name}");
         }
+        let old = Manifest {
+            minecraft: "1.12.2".into(),
+            loader: Loader::Forge,
+            loader_version: "14.23.5.2864".into(),
+            ..manifest.clone()
+        };
+        assert_eq!(
+            start_arguments(&old, false),
+            "-Xmx4096M -jar forge-1.12.2-14.23.5.2864.jar"
+        );
+        assert!(super::scripts(&old)[2].1.contains("Java 8."));
         manifest.loader_version = "1\"; rm -rf ~; \"".into();
         assert!(super::scripts(&manifest).is_empty());
     }
