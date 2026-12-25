@@ -1,3 +1,4 @@
+mod extend;
 mod release;
 
 use std::{
@@ -12,17 +13,18 @@ use std::{
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use grindstone_engine::{
+    archive,
     bisect::{self, Next, Search, Symptom, Verdict},
     crash, curseforge,
     defaults::{self, Origin, Reference},
     git::{self, Repository, Status, Update},
     import, index,
     jar::Inspector,
+    launcher::Launcher,
     log::Level,
     mods,
     pack::Loader,
-    paths::{self, Settings},
-    prism::Prism,
+    paths, plugin,
     problems::{self, Problem, Severity},
     project::Project,
     reload,
@@ -54,7 +56,7 @@ struct Cli {
 enum Command {
     /// List the instances of the launchers on this computer
     Instances,
-    /// Create a project from an instance, which is only read
+    /// Create a project from an instance or an archive, which is only read
     Import(Import),
     /// Copy a shared project and get its files
     Clone {
@@ -75,7 +77,8 @@ enum Command {
     Search {
         query: String,
     },
-    /// Add a mod from Modrinth, with those it requires
+    /// Add a mod from Modrinth, "curseforge:number" or the address of a release on GitHub,
+    /// with those it requires
     Add {
         id: String,
     },
@@ -220,6 +223,8 @@ enum Command {
     Types,
     #[command(flatten)]
     Release(release::Command),
+    #[command(flatten)]
+    Extend(extend::Command),
     /// Save the CurseForge key read from the standard input in the system keychain
     CurseforgeKey,
 }
@@ -307,15 +312,34 @@ fn megabytes(size: u64) -> String {
     format!("{:.1} MB", size as f64 / 1e6)
 }
 
-fn prism() -> Result<Prism> {
-    Prism::open(&Settings::load().prism()?)
+/// Asks before something that cannot be undone.
+fn confirm(question: &str, yes: bool) -> Result<()> {
+    if yes {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!("Use --yes to do it without being asked");
+    }
+    print!("{question} [y/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if !matches!(answer.trim(), "y" | "Y" | "yes") {
+        bail!("Nothing was done");
+    }
+    Ok(())
 }
 
-fn instance(project: &Project) -> Result<(Prism, Instance)> {
-    let prism = prism()?;
-    let instance = Instance::find(project, &prism)
+/// Folder with the game's libraries: that of the launcher that has them.
+fn game_files() -> Option<PathBuf> {
+    Some(Launcher::open().ok()?.root().to_owned())
+}
+
+fn instance(project: &Project) -> Result<(Launcher, Instance)> {
+    let launcher = Launcher::open()?;
+    let instance = Instance::find(project, &launcher)
         .context("This project has no instance on this computer yet: use \"push\" or \"launch\"")?;
-    Ok((prism, instance))
+    Ok((launcher, instance))
 }
 
 fn main() -> Result<()> {
@@ -360,6 +384,17 @@ fn main() -> Result<()> {
             let jars = mods::inspect(&project, &store, &Inspector::default());
             let mut found = problems::find(&project, &store, &jars);
             found.extend(variant::check(&project, &store, &Inspector::default()));
+            let plugins: Vec<_> = plugin::active()
+                .into_iter()
+                .filter_map(|plugin| match plugin.extensions(&project) {
+                    Ok(list) => Some((plugin, list)),
+                    Err(error) => {
+                        found.push(plugin::failure(&error));
+                        None
+                    }
+                })
+                .collect();
+            found.extend(plugin::problems(&project, &plugins));
             for problem in &found {
                 show_problem(problem);
             }
@@ -378,16 +413,18 @@ fn main() -> Result<()> {
                 let id = match &found.source {
                     mods::Source::Modrinth(id) => id.clone(),
                     mods::Source::CurseForge(id) => format!("curseforge:{id}"),
+                    mods::Source::GitHub { .. } => query.clone(),
                 };
                 println!("{id:20} {} - {}", found.name, found.description);
             }
         }
         Command::Add { id } => {
+            let mut project = open()?;
             let source = match id.strip_prefix("curseforge:") {
                 Some(id) => mods::Source::CurseForge(id.parse()?),
+                None if id.starts_with("https://") => github_file(&project, &id)?,
                 None => mods::Source::Modrinth(id),
             };
-            let mut project = open()?;
             for key in mods::add(&mut project, &store, &source, &progress)? {
                 println!("added {}", project.lock.files[&key].path);
             }
@@ -482,15 +519,20 @@ fn main() -> Result<()> {
             follow(
                 &project,
                 &store,
-                Follower::launch(&prism()?, &instance, &extra)?,
+                Follower::launch(&Launcher::open()?, &instance, &extra)?,
                 level,
             );
         }
         Command::Follow { level } => {
             let project = open()?;
             let level = Level::parse(&level).context("unknown level")?;
-            let (prism, instance) = instance(&project)?;
-            follow(&project, &store, Follower::attach(&prism, &instance), level);
+            let (launcher, instance) = instance(&project)?;
+            follow(
+                &project,
+                &store,
+                Follower::attach(&launcher, &instance),
+                level,
+            );
         }
         Command::Reload { client } => {
             let (_, instance) = instance(&open()?)?;
@@ -506,8 +548,8 @@ fn main() -> Result<()> {
         Command::Watch => watch(&cli.project, &store)?,
         Command::Find { query } => {
             let project = open()?;
-            let prism = Settings::load().prism().ok();
-            let catalog = index::catalog(&project, &store, prism.as_deref())?;
+            let files = game_files();
+            let catalog = index::catalog(&project, &store, files.as_deref())?;
             for hit in index::search(&project, Some(&catalog), &query) {
                 match hit {
                     index::Hit::File(path) => println!("file    {path}"),
@@ -540,7 +582,7 @@ fn main() -> Result<()> {
                 let made = defaults::generate(
                     &project,
                     &store,
-                    &Settings::load().prism()?,
+                    Launcher::open()?,
                     &play_offline(offline),
                     &AtomicBool::new(false),
                     &stages,
@@ -600,16 +642,17 @@ fn main() -> Result<()> {
             println!("{}", folder.display());
             fetch(&Project::open(&folder)?, &store)?;
         }
-        Command::EndTry => trial::close(&open()?, prism().ok().as_ref())?,
+        Command::EndTry => trial::close(&open()?, Launcher::open().ok().as_ref())?,
         Command::Settle { choices } => settle(&open()?, &choices)?,
         Command::Stop => run::stop(&instance(&open()?)?.1.folder)?,
         Command::Types => {
             let project = open()?;
-            let (prism, instance) = instance(&project)?;
-            let report = scripts::generate_types(&project, &prism.root, &instance.game())?;
+            let (launcher, instance) = instance(&project)?;
+            let report = scripts::generate_types(&project, launcher.root(), &instance.game())?;
             println!("{} classes, {} events", report.classes, report.events);
         }
         Command::Release(command) => release::run(command, &cli.project, open()?, &store)?,
+        Command::Extend(command) => extend::run(command, &open, &store)?,
         Command::CurseforgeKey => {
             let mut key = String::new();
             std::io::stdin().read_line(&mut key)?;
@@ -620,6 +663,21 @@ fn main() -> Result<()> {
         variant::capture(&Project::open(&cli.project)?, name)?;
     }
     Ok(())
+}
+
+fn github_file(project: &Project, address: &str) -> Result<mods::Source> {
+    let found = mods::search(project, address)?;
+    match found.as_slice() {
+        [only] => Ok(only.source.clone()),
+        [] => bail!("This release has no file for this pack"),
+        several => {
+            let names: Vec<&str> = several.iter().map(|found| found.name.as_str()).collect();
+            bail!(
+                "This release has several files: give the address of one of them ({})",
+                names.join(", ")
+            )
+        }
+    }
 }
 
 fn show_problem(problem: &Problem) {
@@ -682,8 +740,8 @@ fn watch(folder: &Path, store: &Store) -> Result<()> {
 }
 
 fn item(project: &Project, store: &Store, id: &str) -> Result<()> {
-    let prism = Settings::load().prism().ok();
-    let catalog = index::catalog(project, store, prism.as_deref())?;
+    let files = game_files();
+    let catalog = index::catalog(project, store, files.as_deref())?;
     if let Some(item) = catalog.items.get(id) {
         println!("{} ({id})", item.name);
     }
@@ -757,7 +815,7 @@ fn bisect_with(project: &Project, store: &Store, action: Bisect) -> Result<()> {
         }
         Bisect::Run { offline } => {
             let mut search = current()?;
-            let (prism, extra) = (Settings::load().prism()?, play_offline(offline));
+            let (launcher, extra) = (Launcher::open()?, play_offline(offline));
             while let Next::Try(mods) = search.next() {
                 println!(
                     "Launch {} with {} mods, {} left at most",
@@ -766,7 +824,7 @@ fn bisect_with(project: &Project, store: &Store, action: Bisect) -> Result<()> {
                     search.launches_left()
                 );
                 let cancel = AtomicBool::new(false);
-                match search.launch(project, store, &prism, &extra, &cancel, &stages)? {
+                match search.launch(project, store, launcher.clone(), &extra, &cancel, &stages)? {
                     Verdict::Told => {}
                     Verdict::Ask(question) => {
                         search.save(project)?;
@@ -846,7 +904,14 @@ fn settle(project: &Project, choices: &[String]) -> Result<()> {
 }
 
 fn import_instance(options: Import, store: &Store) -> Result<()> {
-    let mut source = import::detect(&options.instance)?;
+    let mut source = if options.instance.is_file() {
+        archive::open(&options.instance, store, &progress)?
+    } else {
+        import::detect(&options.instance)?
+    };
+    for note in &source.notes {
+        println!("{note}");
+    }
     let manifest = &mut source.manifest;
     if let Some(loader) = options.loader {
         manifest.loader = Loader::parse(&loader).context("unknown loader")?;
@@ -995,7 +1060,7 @@ fn push(project: &mut Project, store: &Store) -> Result<(Instance, run::Pushed)>
             missing.len()
         );
     }
-    let (instance, pushed) = Instance::prepare(project, &prism()?, store, &progress)?;
+    let (instance, pushed) = Instance::prepare(project, &Launcher::open()?, store, &progress)?;
     eprint!("\r\x1b[K");
     println!(
         "Instance updated: {} files written, {} removed",

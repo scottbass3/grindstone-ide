@@ -1,7 +1,6 @@
 //! Commands to prepare a version of the pack and to publish it.
 
 use std::{
-    io::{IsTerminal as _, Write as _},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
     time::Duration,
@@ -13,7 +12,9 @@ use grindstone_engine::{
     changelog, ci,
     export::{self, Review},
     git::Repository,
+    github,
     jar::Inspector,
+    launcher::Launcher,
     mods,
     pack::{Permission, Side},
     paths::Settings,
@@ -26,7 +27,7 @@ use grindstone_engine::{
     summary, variant,
 };
 
-use crate::{explain, progress, show_problem, stages};
+use crate::{confirm, explain, progress, show_problem, stages};
 
 const TARGETS: [&str; 3] = ["modrinth", "curseforge", "server"];
 
@@ -111,20 +112,20 @@ pub enum Command {
     },
     /// Tell which project of a platform the pack is published to
     PublishTo {
-        #[arg(value_parser = ["modrinth", "curseforge"])]
+        #[arg(value_parser = ["modrinth", "curseforge", "github"])]
         platform: String,
         id: String,
     },
     /// Send a version to a platform
     Publish {
-        #[arg(value_parser = ["modrinth", "curseforge"])]
+        #[arg(value_parser = ["modrinth", "curseforge", "github"])]
         platform: String,
         #[arg(long, default_value = "release", value_parser = ["release", "beta", "alpha"])]
         channel: String,
         /// Make it visible at once, instead of leaving this to you on the platform
         #[arg(long)]
         visible: bool,
-        /// Send the server pack too, on CurseForge
+        /// Send the server pack too, on CurseForge and GitHub
         #[arg(long)]
         server: bool,
         /// Do not ask before sending
@@ -133,7 +134,7 @@ pub enum Command {
     },
     /// Save the token of a platform read from the standard input in the system keychain
     PublishToken {
-        #[arg(value_parser = ["modrinth", "curseforge"])]
+        #[arg(value_parser = ["modrinth", "curseforge", "github"])]
         platform: String,
     },
     /// Add a workflow that checks and builds the pack on GitHub
@@ -268,8 +269,13 @@ pub fn run(command: Command, folder: &Path, mut project: Project, store: &Store)
         }
         Command::PublishTo { platform, id } => {
             let publish = &mut project.manifest.publish;
-            match target(&platform) {
-                Target::Modrinth => publish.modrinth = Some(id),
+            match Target::parse(&platform) {
+                _ if platform == "github" => {
+                    let known = github::repository(&id);
+                    publish.github =
+                        Some(known.context("Give the address of a repository on GitHub")?);
+                }
+                Some(Target::Modrinth) => publish.modrinth = Some(id),
                 _ => {
                     let id = id.parse().context("CurseForge projects have a number")?;
                     publish.curseforge = Some(id);
@@ -285,7 +291,7 @@ pub fn run(command: Command, folder: &Path, mut project: Project, store: &Store)
             yes,
         } => {
             let options = Options {
-                target: target(&platform),
+                target: Target::parse(&platform),
                 channel: Channel::parse(&channel).unwrap_or_default(),
                 visible,
                 server,
@@ -300,8 +306,9 @@ pub fn run(command: Command, folder: &Path, mut project: Project, store: &Store)
             )?;
         }
         Command::PublishToken { platform } => {
-            let secret = match target(&platform) {
-                Target::Modrinth => Secret::ModrinthToken,
+            let secret = match platform.as_str() {
+                "modrinth" => Secret::ModrinthToken,
+                "github" => Secret::GitHubToken,
                 _ => Secret::CurseForgeToken,
             };
             let mut token = String::new();
@@ -468,7 +475,8 @@ fn test_server(
 }
 
 struct Options {
-    target: Target,
+    /// `None` for GitHub, which gets the Modrinth and server packs.
+    target: Option<Target>,
     channel: Channel,
     visible: bool,
     server: bool,
@@ -482,9 +490,18 @@ fn publish_version(
     inspector: &Inspector,
     options: &Options,
 ) -> Result<()> {
-    let target = options.target;
-    let destination = publish::destination(project, target)
-        .with_context(|| format!("Use \"publish-to {}\" first", target.id()))?;
+    let name = match options.target {
+        Some(Target::Modrinth) => "Modrinth",
+        Some(_) => "CurseForge",
+        None => "GitHub",
+    };
+    let destination = match options.target {
+        Some(target) => publish::destination(project, target),
+        None => project.manifest.publish.github.clone(),
+    };
+    let destination =
+        destination.with_context(|| format!("Use \"publish-to {}\" first", name.to_lowercase()))?;
+    let target = options.target.unwrap_or(Target::Modrinth);
     let changelog = changelog::read(pack).context("Use \"changelog\" first, then review it")?;
     let repository = Repository::new(&pack.root);
     if !repository.changes()?.is_empty() {
@@ -497,8 +514,8 @@ fn publish_version(
     let to = export::folder(project);
     let archive = build(project, store, inspector, target, &to, false)?;
     let server = if options.server {
-        if target != Target::CurseForge {
-            bail!("Only CurseForge takes a server pack: a Modrinth pack already serves both");
+        if options.target == Some(Target::Modrinth) {
+            bail!("Modrinth does not take a server pack: its packs already serve both");
         }
         Some(build(
             project,
@@ -518,7 +535,7 @@ fn publish_version(
     }
     let manifest = &project.manifest;
     println!(
-        "{} {} ({}) goes to the project {destination} of {target}, {}",
+        "{} {} ({}) goes to {destination} on {name}, {}",
         manifest.name,
         manifest.version,
         options.channel.id(),
@@ -528,18 +545,7 @@ fn publish_version(
             "hidden until you make it visible there"
         }
     );
-    if !options.yes {
-        if !std::io::stdin().is_terminal() {
-            bail!("Use --yes to send it without being asked");
-        }
-        print!("Send it? [y/N] ");
-        std::io::stdout().flush()?;
-        let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer)?;
-        if !matches!(answer.trim(), "y" | "Y" | "yes") {
-            bail!("Nothing was sent");
-        }
-    }
+    confirm("Send it?", options.yes)?;
     let release = Release {
         archive: &archive,
         server: server.as_deref(),
@@ -547,7 +553,16 @@ fn publish_version(
         channel: options.channel,
         visible: options.visible,
     };
-    let address = publish::send(project, target, &release, &progress)?;
+    let address = match options.target {
+        Some(target) => publish::send(project, target, &release, &progress)?,
+        None => {
+            let archives: Vec<&Path> = [Some(archive.as_path()), server.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect();
+            github::publish(project, &archives, &release, &progress)?
+        }
+    };
     println!("\r\x1b[KSent: {address}");
     if repository.mark(&format!("v{}", manifest.version))? {
         println!("This state of the project is marked v{}", manifest.version);
@@ -580,7 +595,7 @@ fn variants(project: &Project, action: Variant) -> Result<()> {
         Variant::LeaveOut { name, mods } => variant::leave_out(project, &name, &mods, true)?,
         Variant::TakeBack { name, mods } => variant::leave_out(project, &name, &mods, false)?,
         Variant::Delete { name } => {
-            variant::delete(project, &name, crate::prism().ok().as_ref())?;
+            variant::delete(project, &name, Launcher::open().ok().as_ref())?;
         }
     }
     Ok(())
