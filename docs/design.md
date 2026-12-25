@@ -452,7 +452,7 @@ Division of work, as found in the code in December 2026:
 | Diff display, unified or side by side | gpui-kit | Computing pack-specific differences |
 | Git conflicts: current, incoming or both | gpui-kit | Merging by key and by mod (§7.3) |
 | Git operations | `git` executable | Interface: changes, commit, branches, history |
-| Lossless TOML editing | `toml_edit` | An equivalent for JSON5, to be found or written |
+| Lossless editing of TOML, JSON and JSON5 | `toml_edit`, for the positions in TOML files | Editing by text ranges, and the JSON5 parser. About 700 lines in prototype 4 |
 | Log console | gpui-kit virtual lists | Filters and links to files |
 | Project-wide search, Problems panel, launch profiles | — | To be written |
 
@@ -574,6 +574,26 @@ What to plan for:
 - **First launch of a version**: the prototype relies on version metadata that Prism has already downloaded. The IDE must fetch it, or have Prism do so.
 
 Still to be tried: Windows, where the wrapper and stopping work differently, a signed-in account (the tests ran offline), Fabric, a large pack, a crash during play and a crash of Java itself.
+
+#### Prototype 4 results (December 2026)
+
+Code in [`prototypes/lossless-editing`](../prototypes/lossless-editing), tried on the 911 TOML, JSON and JSON5 configs of Breizh Craft S2. **Configs can be edited without losing comments or formatting**, by replacing only the affected range of the text.
+
+| Checked | Result |
+|---|---|
+| Files read | 910 out of 911 |
+| Changing, removing and adding back 7,396 keys | No wrong value, according to a second parser |
+| Lines touched when changing a simple value | Only the line of that value |
+| Same check with Windows line endings | Same result |
+
+What to plan for:
+
+- **`toml_edit` alone is not enough**: it adds a line break at the end of files that have none (18 in the pack), and removing the first key also removes the comment at the top of the file. It now only gives positions.
+- **Files the game accepts can be invalid**: `quark-common.toml` has a stray carriage return that strict TOML refuses. Such a file must stay editable as text, with an offer to repair it.
+- **Which comment belongs to a key is a guess**: those just above it, up to a blank line. The comment that introduces a group can therefore leave with its first key.
+- **Other formats**: SNBT, `.cfg`, `.properties` and YAML make up about 80 files of the pack. They are compared as a whole for now.
+
+Still to be tried: adding items to lists, and TOML tables without a section of their own.
 
 #### Prototype 5 results (December 2026)
 
