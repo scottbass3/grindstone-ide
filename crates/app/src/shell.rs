@@ -65,7 +65,10 @@ impl Shell {
             Ok(project) => project,
             Err(error) => return ui::fail(&format!("{error:#}"), window, cx),
         };
-        let _ = Settings::remember(&project.root);
+        // Copies made to try a branch do not last.
+        if project.local.trial.is_none() {
+            let _ = Settings::remember(&project.root);
+        }
         window.close_all_dialogs(cx);
         let ide = cx.new(|cx| Ide::new(project, window, cx));
         self._subscription =

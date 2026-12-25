@@ -146,6 +146,64 @@ pub fn ask(
     cx: &mut App,
     answered: impl Fn(String, &mut Window, &mut App) + 'static,
 ) {
+    let refuse_empty = move |text: String, window: &mut Window, cx: &mut App| {
+        let is_answer = !text.is_empty();
+        if is_answer {
+            answered(text, window, cx);
+        }
+        is_answer
+    };
+    ask_text(
+        title,
+        description,
+        placeholder,
+        value,
+        action,
+        window,
+        cx,
+        refuse_empty,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ask_or_empty(
+    title: &'static str,
+    description: &'static str,
+    placeholder: &'static str,
+    value: String,
+    action: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+    answered: impl Fn(String, &mut Window, &mut App) + 'static,
+) {
+    let accept = move |text: String, window: &mut Window, cx: &mut App| {
+        answered(text, window, cx);
+        true
+    };
+    ask_text(
+        title,
+        description,
+        placeholder,
+        value,
+        action,
+        window,
+        cx,
+        accept,
+    );
+}
+
+/// `answered` tells whether the dialog can close.
+#[allow(clippy::too_many_arguments)]
+fn ask_text(
+    title: &'static str,
+    description: &'static str,
+    placeholder: &'static str,
+    value: String,
+    action: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+    answered: impl Fn(String, &mut Window, &mut App) -> bool + 'static,
+) {
     let input = cx.new(|cx| {
         InputState::new(window, cx)
             .placeholder(placeholder)
@@ -166,11 +224,7 @@ pub fn ask(
             .ok_text(action)
             .on_ok(move |_, window, cx| {
                 let text = answer.read(cx).value().trim().to_owned();
-                if text.is_empty() {
-                    return false;
-                }
-                answered(text, window, cx);
-                true
+                answered(text, window, cx)
             })
     });
 }
@@ -183,9 +237,13 @@ pub fn field(label: &'static str, input: &Entity<InputState>) -> impl IntoElemen
 }
 
 pub fn count(count: usize, what: &str) -> String {
+    count_as(count, what, &format!("{what}s"))
+}
+
+pub fn count_as(count: usize, one: &str, many: &str) -> String {
     match count {
-        1 => format!("1 {what}"),
-        _ => format!("{count} {what}s"),
+        1 => format!("1 {one}"),
+        _ => format!("{count} {many}"),
     }
 }
 

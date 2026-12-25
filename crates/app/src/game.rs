@@ -1,12 +1,13 @@
 //! Launching the pack, its console and its crashes.
 
-use std::{rc::Rc, time::Duration};
+use std::{collections::BTreeSet, rc::Rc, time::Duration};
 
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, IconName, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState},
+    notification::Notification,
     scroll::ScrollableElement as _,
     v_flex,
 };
@@ -18,9 +19,10 @@ use gpui_kit::{
 };
 use grindstone_engine::{
     log::{Level, Record},
-    mods,
+    mods, reload,
     run::{self, Event, Follower, Instance},
     scripts,
+    sync::Reload,
 };
 
 use crate::{
@@ -86,7 +88,64 @@ impl Game {
     }
 }
 
+/// Lets the interface be tried without an account.
+pub fn play_offline() -> Vec<String> {
+    match std::env::var("GRINDSTONE_OFFLINE_NAME") {
+        Ok(name) => vec!["--offline".to_owned(), name],
+        Err(_) => Vec::new(),
+    }
+}
+
 impl Ide {
+    /// Tells the running game about the files it just received.
+    pub fn reload_game(
+        &mut self,
+        what: BTreeSet<Reload>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Before that, the game will read them by itself.
+        let is_ready = matches!(
+            self.game.stage.as_deref(),
+            Some("Main menu" | "Opening the world" | "In a world" | "Running")
+        );
+        if !is_ready || what.is_empty() {
+            return;
+        }
+        let project = self.project.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let results = cx
+                .background_spawn(async move {
+                    let prism = prism()?;
+                    let instance = Instance::find(&project, &prism)
+                        .ok_or_else(|| anyhow::anyhow!("The test instance no longer exists"))?;
+                    let results = what.into_iter().map(|what| {
+                        let result = reload::request(&instance.folder, &instance.game(), what);
+                        (what, result)
+                    });
+                    anyhow::Ok(results.collect::<Vec<_>>())
+                })
+                .await;
+            let _ = this.update_in(cx, |_, window, cx| match results {
+                Ok(results) => {
+                    for (what, result) in results {
+                        match result {
+                            Ok(()) => ui::inform("Reloaded in the game", window, cx),
+                            // Nothing went wrong: the user has something to do.
+                            Err(error) if matches!(what, Reload::Assets | Reload::Restart) => {
+                                let note = Notification::info(format!("{error:#}"));
+                                window.push_notification(note, cx);
+                            }
+                            Err(error) => ui::fail(&format!("{error:#}"), window, cx),
+                        }
+                    }
+                }
+                Err(error) => ui::fail(&format!("{error:#}"), window, cx),
+            });
+        })
+        .detach();
+    }
+
     pub fn filter_console(&mut self, cx: &mut Context<Self>) {
         let game = &mut self.game;
         let excess = game.lines.len().saturating_sub(MAX_LINES);
@@ -108,6 +167,11 @@ impl Ide {
         if self.game.is_active() {
             return;
         }
+        if self.trials.read(cx).job.is_some() {
+            let message = "A trial is running: wait for its end, or stop it, before playing";
+            window.push_notification(Notification::warning(message), cx);
+            return;
+        }
         self.save_all(window, cx);
         let (mut project, store) = (self.project.clone(), self.store.clone());
         ui::run(
@@ -122,12 +186,7 @@ impl Ide {
                 }
                 let prism = prism()?;
                 let (instance, pushed) = Instance::prepare(&mut project, &prism, &store, progress)?;
-                // Lets the interface be tried without an account.
-                let extra = match std::env::var("GRINDSTONE_OFFLINE_NAME") {
-                    Ok(name) => vec!["--offline".to_owned(), name],
-                    Err(_) => Vec::new(),
-                };
-                let follower = Follower::launch(&prism, &instance, &extra)?;
+                let follower = Follower::launch(&prism, &instance, &play_offline())?;
                 Ok((project, Ok((follower, pushed.conflicts.len()))))
             },
             |this, (project, result), window, cx| {
@@ -409,6 +468,14 @@ impl Ide {
                 cx,
             ))
             .children(suspects)
+            .child(
+                h_flex().child(
+                    Button::new("search-culprit")
+                        .small()
+                        .label("Not sure? Find the culprit by launching with fewer mods…")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_trials(window, cx))),
+                ),
+            )
             .when_some(report, |this, path| {
                 this.child(
                     h_flex().child(

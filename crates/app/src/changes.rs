@@ -18,10 +18,11 @@ use gpui_kit::{
     Window, div, uniform_list,
 };
 use grindstone_engine::{
-    git::{Change, Repository, Status, Update},
+    git::{Change, Repository, SavedVersion, Status, Update},
     mods,
-    project::Project,
+    project::{LOCK, MANIFEST, Project},
     run::Instance,
+    summary,
     sync::{Difference, Kind, Side, Sync},
 };
 
@@ -37,12 +38,15 @@ enum Row {
     GameMod(String),
     ShowUnknown(usize),
     Unknown(String),
-    Version(SharedString),
+    Version(SavedVersion),
 }
 
 impl Ide {
     pub fn save_version(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let message = self.message.read(cx).value().to_string();
+        let mut message = self.message.read(cx).value().to_string();
+        if message.trim().is_empty() {
+            message = summary::message(&self.now.unsaved);
+        }
         self.save_all(window, cx);
         let repository = Repository::new(&self.project.root);
         let work = move |_: grindstone_engine::Progress| repository.save(&message);
@@ -61,7 +65,7 @@ impl Ide {
     }
 
     /// Runs a git operation that can bring changes from the team.
-    fn receive(
+    pub fn receive(
         &mut self,
         label: &'static str,
         done: &'static str,
@@ -77,19 +81,28 @@ impl Ide {
             window,
             cx,
             move |progress| {
-                let update = operation(&Repository::new(&root))?;
-                let missing = match update {
-                    Update::Received(_) => mods::fetch(&Project::open(&root)?, &store, progress)?,
+                let repository = Repository::new(&root);
+                let before = repository.head()?;
+                let update = operation(&repository)?;
+                let project = Project::open(&root);
+                let missing = match &project {
+                    // Conflict markers can make it unreadable meanwhile.
+                    Ok(project) if repository.head()? != before => {
+                        mods::fetch(project, &store, progress)?
+                    }
                     _ => Vec::new(),
                 };
-                Ok((update, missing))
+                Ok((update, missing, before))
             },
-            move |this, (update, missing), window, cx| {
+            move |this, (update, missing, before), window, cx| {
                 match update {
                     Update::Nothing => ui::inform(done, window, cx),
-                    Update::Received(1) => ui::inform("1 version received", window, cx),
                     Update::Received(count) => {
-                        ui::inform(format!("{count} versions received"), window, cx)
+                        let title = format!("{} received", ui::count(count, "version"));
+                        // The job of this operation only ends after this function.
+                        cx.defer_in(window, move |this, window, cx| {
+                            this.summarize(title, before, Some("HEAD".into()), window, cx);
+                        });
                     }
                     Update::Conflicts(paths) => {
                         let message = format!(
@@ -99,8 +112,12 @@ impl Ide {
                         window.push_notification(Notification::warning(message), cx);
                         this.side = SideView::Changes;
                         if let Some(path) = paths.first() {
-                            // One side may have deleted it: its row then has the choices.
-                            let _ = this.show_conflict(path, window, cx);
+                            if is_pack(path) {
+                                this.show_pack_conflicts(window, cx);
+                            } else {
+                                // One side may have deleted it: its row then has the choices.
+                                let _ = this.show_conflict(path, window, cx);
+                            }
                         }
                     }
                 }
@@ -139,7 +156,7 @@ impl Ide {
     }
 
     /// Runs a quick operation on the repository, then shows its effect.
-    fn change_repository(
+    pub fn change_repository(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -248,6 +265,9 @@ impl Ide {
     }
 
     fn open_change(&mut self, change: &Change, window: &mut Window, cx: &mut Context<Self>) {
+        if change.status == Status::Conflict && is_pack(&change.path) {
+            return self.show_pack_conflicts(window, cx);
+        }
         if change.status == Status::Conflict {
             if self.show_conflict(&change.path, window, cx).is_err() {
                 let message =
@@ -257,19 +277,32 @@ impl Ide {
             return;
         }
         match Repository::new(&self.project.root).patch(change) {
-            Ok(patch) => self.show_patch(&change.path, &patch, false, window, cx),
+            Ok(patch) => self.show_patch(&change.path, &patch, None, window, cx),
             Err(error) => ui::fail(&format!("{error:#}"), window, cx),
         }
     }
 
+    /// The changes made by the game, with the keys when the format can tell.
+    fn difference(&self, path: &str) -> anyhow::Result<(String, Vec<String>)> {
+        let instance = Instance::find(&self.project, &prism()?)
+            .ok_or_else(|| anyhow::anyhow!("The test instance no longer exists"))?;
+        let game = instance.game();
+        let sync = Sync::new(&self.project, &game);
+        Ok((sync.patch(path)?, sync.changed_keys(path)?))
+    }
+
+    /// Shows what is left to choose in a file, if anything.
+    pub fn reopen_difference(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Ok((patch, keys)) = self.difference(path)
+            && !keys.is_empty()
+        {
+            self.show_patch(path, &patch, Some(keys), window, cx);
+        }
+    }
+
     fn open_difference(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let patch = prism().and_then(|prism| {
-            let instance = Instance::find(&self.project, &prism)
-                .ok_or_else(|| anyhow::anyhow!("The test instance no longer exists"))?;
-            Sync::new(&self.project, &instance.game()).patch(path)
-        });
-        match patch {
-            Ok(patch) => self.show_patch(path, &patch, true, window, cx),
+        match self.difference(path) {
+            Ok((patch, keys)) => self.show_patch(path, &patch, Some(keys), window, cx),
             Err(error) => ui::fail(&format!("{error:#}"), window, cx),
         }
     }
@@ -278,9 +311,35 @@ impl Ide {
         &self,
         path: &str,
         diff: &Entity<DiffState>,
+        keys: &Rc<Vec<String>>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let (take, discard) = (path.to_owned(), path.to_owned());
+        let ignore = |id: gpui_kit::ElementId, label: String, keys: Vec<String>| {
+            let path = path.to_owned();
+            Button::new(id)
+                .ghost()
+                .xsmall()
+                .icon(IconName::EyeOff)
+                .label(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.close_now(this.active, cx);
+                    this.ignore(path.clone(), keys.clone(), window, cx);
+                }))
+        };
+        // The others can still be written in rules.toml.
+        let ignored = keys
+            .iter()
+            .take(IGNORED_SHOWN)
+            .enumerate()
+            .map(|(ix, key)| ignore(("ignore-key", ix).into(), key.clone(), vec![key.clone()]));
+        let ignored: Vec<_> = ignored
+            .chain([ignore(
+                "ignore-file".into(),
+                "The whole file".into(),
+                Vec::new(),
+            )])
+            .collect();
         v_flex()
             .size_full()
             .child(
@@ -314,6 +373,21 @@ impl Ide {
                                 this.close_now(this.active, cx);
                             })),
                     ),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .flex_wrap()
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(ui::note(
+                        "The game changes it on its own? Never compare:",
+                        cx,
+                    ))
+                    .children(ignored),
             )
             .child(
                 div().flex_1().min_h_0().child(
@@ -359,15 +433,7 @@ impl Ide {
         }
         if !now.history.is_empty() {
             rows.push(Row::Header("Saved versions".into()));
-            rows.extend(now.history.iter().map(|version| {
-                Row::Version(
-                    format!(
-                        "{} · {} · {}",
-                        version.date, version.message, version.author
-                    )
-                    .into(),
-                )
-            }));
+            rows.extend(now.history.iter().cloned().map(Row::Version));
         }
         rows
     }
@@ -431,14 +497,57 @@ impl Ide {
                         ),
                 );
         }
+        let suggestion = summary::message(&now.unsaved);
+        let is_empty = self.message.read(cx).value().trim().is_empty();
+        let branch = Button::new("branches")
+            .ghost()
+            .xsmall()
+            .icon(IconName::Network)
+            .label(now.branch.clone())
+            .accessibility_label("Branches")
+            .tooltip("Branches")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.show("branches", Content::Branches, window, cx);
+            }));
         tools
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(branch)
+                    .when(!now.unsaved.is_empty(), |this| {
+                        this.child(
+                            Button::new("in-words")
+                                .ghost()
+                                .xsmall()
+                                .label("What changed, in words")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.save_all(window, cx);
+                                    this.summarize(
+                                        "Not saved yet".into(),
+                                        "HEAD".into(),
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    }),
+            )
             .child(
                 Input::new(&self.message)
                     .small()
                     .aria_label("What did you change?"),
             )
+            .when(is_empty && !suggestion.is_empty(), |this| {
+                this.child(
+                    ui::note(format!("If left empty: “{suggestion}”"), cx)
+                        .text_xs()
+                        .line_clamp(2),
+                )
+            })
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         Button::new("save-version")
@@ -482,7 +591,23 @@ impl Ide {
                             .on_click(cx.listener(|this, _, window, cx| this.share(window, cx))),
                     ),
             )
+            .children(self.team.unreachable.clone().map(|reason| {
+                ui::note(
+                    format!("The team's changes cannot be seen for now: {reason}"),
+                    cx,
+                )
+                .text_xs()
+                .line_clamp(3)
+            }))
     }
+}
+
+/// Keys that can be ignored in one click.
+const IGNORED_SHOWN: usize = 6;
+
+/// The list of mods is settled mod by mod, in both files at once.
+pub fn is_pack(path: &str) -> bool {
+    path == MANIFEST || path == LOCK
 }
 
 fn render_row(ix: usize, row: &Row, ide: &Entity<Ide>, cx: &gpui_kit::App) -> AnyElement {
@@ -521,7 +646,19 @@ fn render_row(ix: usize, row: &Row, ide: &Entity<Ide>, cx: &gpui_kit::App) -> An
     let muted = cx.theme().muted_foreground;
     match row {
         Row::Header(text) => ui::header(text.clone(), cx).px_2().into_any_element(),
-        Row::Version(text) => item(text).child(line("·", muted, text)).into_any_element(),
+        Row::Version(version) => {
+            let text = format!(
+                "{} · {} · {}",
+                version.date, version.message, version.author
+            );
+            let (ide, version) = (ide.clone(), version.clone());
+            item(&text)
+                .child(line("·", muted, &text))
+                .on_click(move |_, window, cx| {
+                    ide.update(cx, |ide, cx| ide.show_version(&version, window, cx));
+                })
+                .into_any_element()
+        }
         Row::Saved(change) => {
             let (mark, color) = match change.status {
                 Status::Conflict => ("!", danger),
@@ -531,6 +668,9 @@ fn render_row(ix: usize, row: &Row, ide: &Entity<Ide>, cx: &gpui_kit::App) -> An
             };
             let path = change.path.strip_prefix("content/").unwrap_or(&change.path);
             let row = line(mark, color, path).map(|row| {
+                if is_pack(&change.path) && change.status == Status::Conflict {
+                    return row.child(ui::note("choose mod by mod", cx));
+                }
                 if change.status != Status::Conflict {
                     return row.child(button(
                         ("undo", ix),
@@ -634,14 +774,25 @@ fn render_row(ix: usize, row: &Row, ide: &Entity<Ide>, cx: &gpui_kit::App) -> An
                 .into_any_element()
         }
         Row::Unknown(path) => item(path)
-            .child(line("?", muted, path).child(button(
-                ("take-unknown", ix),
-                IconName::Check,
-                "Add this file to the project",
-                ide,
-                &vec![path.clone()],
-                Ide::take,
-            )))
+            .child(
+                line("?", muted, path)
+                    .child(button(
+                        ("never", ix),
+                        IconName::EyeOff,
+                        "Never show this file",
+                        ide,
+                        path,
+                        |ide, path, window, cx| ide.ignore(path, Vec::new(), window, cx),
+                    ))
+                    .child(button(
+                        ("take-unknown", ix),
+                        IconName::Check,
+                        "Add this file to the project",
+                        ide,
+                        &vec![path.clone()],
+                        Ide::take,
+                    )),
+            )
             .into_any_element(),
     }
 }

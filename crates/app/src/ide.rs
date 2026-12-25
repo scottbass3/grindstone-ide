@@ -1,11 +1,11 @@
 //! An open project: explorer, tabs, problems and everything they share.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
     rc::Rc,
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use gpui_kit::component::{
@@ -32,7 +32,9 @@ use gpui_kit::{
 };
 use grindstone_engine::{
     crash,
-    git::{Change, Repository, SavedVersion},
+    defaults::{Origin, Reference},
+    git::{Branch, Change, PackConflict, Repository, SavedVersion, Status},
+    index::{self, Mentions},
     jar::{Inspector, Jar},
     mods::{Found, Missing},
     paths::{self, Settings},
@@ -42,19 +44,27 @@ use grindstone_engine::{
     run::{self, Instance},
     scripts, silent,
     store::Store,
-    sync::{Difference, Side, Sync},
+    summary::{self, Line},
+    sync::{Difference, Reload, Side, Sync},
     typescript,
+    watch::{Changed, Watcher},
 };
 
 use crate::{
+    find::Finder,
     game::Game,
     lsp::{self, Client, ScriptProvider},
     settings,
     shell::CloseProject,
+    team::{Summary, Team},
+    trials::Trials,
     ui::{self, Job, Worker},
 };
 
-actions!(ide, [Save, SaveAll, CloseTab, Refresh, Launch]);
+actions!(
+    ide,
+    [Save, SaveAll, CloseTab, Refresh, Launch, Find, LookUp]
+);
 
 pub fn init(cx: &mut App) {
     let mac = cfg!(target_os = "macos");
@@ -65,6 +75,9 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(key("cmd-shift-s", "ctrl-shift-s"), SaveAll, context),
         KeyBinding::new(key("cmd-w", "ctrl-w"), CloseTab, context),
         KeyBinding::new(key("cmd-r", "ctrl-r"), Refresh, context),
+        KeyBinding::new(key("cmd-p", "ctrl-p"), Find, context),
+        KeyBinding::new(key("cmd-shift-f", "ctrl-shift-f"), Find, context),
+        KeyBinding::new("f12", LookUp, context),
         KeyBinding::new("f5", Launch, context),
     ]);
 }
@@ -80,8 +93,8 @@ pub enum Content {
     },
     /// Changes since the last saved version.
     Diff(Entity<DiffState>),
-    /// What the game changed.
-    InstanceDiff(Entity<DiffState>),
+    /// What the game changed, with the keys when the format can tell.
+    InstanceDiff(Entity<DiffState>, Rc<Vec<String>>),
     Conflict {
         diff: Entity<DiffState>,
         _subscription: Subscription,
@@ -90,6 +103,13 @@ pub enum Content {
     AddMods,
     Missing(Rc<Vec<Missing>>),
     Crash(Rc<Crash>),
+    Item,
+    Recipe,
+    Summary(Rc<Summary>),
+    PackConflicts(Rc<Vec<PackConflict>>),
+    Branches,
+    Defaults,
+    Culprit,
 }
 
 pub struct Crash {
@@ -112,12 +132,19 @@ impl OpenTab {
             Content::Edit { dirty: true, .. } => format!("{name} ●"),
             Content::Edit { .. } => name.to_owned(),
             Content::Diff(_) => format!("{name} (changes)"),
-            Content::InstanceDiff(_) => format!("{name} (in game)"),
+            Content::InstanceDiff(..) => format!("{name} (in game)"),
             Content::Conflict { .. } => format!("{name} (conflict)"),
             Content::Mod => format!("{name} (mod)"),
             Content::AddMods => "Add mods".into(),
             Content::Missing(_) => "Missing files".into(),
             Content::Crash(_) => "Crash".into(),
+            Content::Item => format!("{name} (item)"),
+            Content::Recipe => format!("{name} (recipe)"),
+            Content::Summary(_) => "What changed".into(),
+            Content::PackConflicts(_) => "Mods to choose".into(),
+            Content::Branches => "Branches".into(),
+            Content::Defaults => "Configs".into(),
+            Content::Culprit => "Find the culprit".into(),
         }
     }
 }
@@ -125,6 +152,7 @@ impl OpenTab {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SideView {
     Explorer,
+    Search,
     Mods,
     Changes,
 }
@@ -156,6 +184,16 @@ pub struct Snapshot {
     pub jars: Arc<HashMap<String, Arc<Jar>>>,
     pub missing: usize,
     problems: Vec<Problem>,
+    /// Changes since the last saved version, in words.
+    pub unsaved: Rc<Vec<Line>>,
+    /// Files that the team changed, with their author.
+    pub incoming: BTreeMap<String, String>,
+    pub branches: Vec<Branch>,
+    pub mentions: Arc<Mentions>,
+    pub reference: Option<Reference>,
+    pub origins: Rc<BTreeMap<String, Origin>>,
+    /// Keys that change by themselves and are not ignored yet.
+    pub unstable: Rc<Vec<(String, String)>>,
 }
 
 pub struct InstanceState {
@@ -180,12 +218,20 @@ struct Read {
     missing: usize,
     problems: Vec<Problem>,
     conflicts: usize,
+    reload: BTreeSet<Reload>,
+    unsaved: Vec<Line>,
+    incoming: BTreeMap<String, String>,
+    branches: Vec<Branch>,
+    mentions: Mentions,
+    reference: Option<Reference>,
+    origins: BTreeMap<String, Origin>,
+    unstable: Vec<(String, String)>,
 }
 
 pub struct Ide {
     pub project: Project,
     pub store: Arc<Store>,
-    inspector: Arc<Inspector>,
+    pub inspector: Arc<Inspector>,
     pub now: Snapshot,
     pub game: Game,
     pub side: SideView,
@@ -205,10 +251,24 @@ pub struct Ide {
     pub active: usize,
     server: Server,
     script_problems: Vec<Problem>,
+    /// Identifiers that belong to no mod.
+    unknown_ids: Vec<Problem>,
+    pub finder: Finder,
+    pub team: Team,
+    pub trials: Entity<Trials>,
+    watched: Option<Watched>,
+    _team_watch: Task<()>,
     pub job: Option<Job>,
     refreshing: Task<()>,
     _analysis: Task<()>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Files watched in the background, and what changed in them.
+struct Watched {
+    game: Option<std::path::PathBuf>,
+    changed: Arc<Mutex<Changed>>,
+    _poll: Task<()>,
 }
 
 impl EventEmitter<CloseProject> for Ide {}
@@ -259,6 +319,7 @@ fn list(project: &Project) -> Vec<String> {
 }
 
 fn read(project: &Project, store: &Store, inspector: &Inspector, push: bool) -> Read {
+    let repository = Repository::new(&project.root);
     let project = Project::open(&project.root).map(|mut fresh| {
         // Jobs may have created the instance since.
         if fresh.local.instance.is_none() {
@@ -266,36 +327,47 @@ fn read(project: &Project, store: &Store, inspector: &Inspector, push: bool) -> 
         }
         fresh
     });
-    let repository = |project: &Project| Repository::new(&project.root);
+    // Known even when the list of mods cannot be read, as during a conflict.
     let mut read = Read {
         files: Vec::new(),
-        branch: String::new(),
-        changes: Vec::new(),
-        distance: (0, 0),
-        merging: false,
-        remote: None,
-        history: Vec::new(),
+        branch: repository.branch().unwrap_or_default(),
+        changes: repository.changes().unwrap_or_default(),
+        distance: repository.distance().unwrap_or_default(),
+        merging: repository.is_merging(),
+        remote: repository.remote(),
+        history: repository.history(30).unwrap_or_default(),
         instance: None,
         jars: HashMap::new(),
         missing: 0,
         problems: Vec::new(),
         conflicts: 0,
+        reload: BTreeSet::new(),
+        unsaved: Vec::new(),
+        incoming: repository.incoming().unwrap_or_default(),
+        branches: repository.branches().unwrap_or_default(),
+        mentions: Mentions::default(),
+        reference: None,
+        origins: BTreeMap::new(),
+        unstable: Vec::new(),
         project,
     };
     let Ok(project) = &read.project else {
         return read;
     };
-    let repository = repository(project);
     read.files = list(project);
-    read.branch = repository.branch().unwrap_or_default();
-    read.changes = repository.changes().unwrap_or_default();
-    read.distance = repository.distance().unwrap_or_default();
-    read.merging = repository.is_merging();
-    read.remote = repository.remote();
-    read.history = repository.history(30).unwrap_or_default();
     read.jars = grindstone_engine::mods::inspect(project, store, inspector);
     read.missing = project.missing(store).len();
     read.problems = problems::find(project, store, &read.jars);
+    if !read.merging {
+        read.unsaved = summary::compare(project, &repository, "HEAD", None, store, inspector)
+            .unwrap_or_default();
+    }
+    read.mentions = index::mentions(project);
+    if let Some(reference) = Reference::open(project) {
+        read.origins = reference.origins(project);
+        read.unstable = reference.suggestions(project);
+        read.reference = Some(reference);
+    }
     if let Ok(prism) = prism()
         && let Some(instance) = Instance::find(project, &prism)
     {
@@ -308,11 +380,19 @@ fn read(project: &Project, store: &Store, inspector: &Inspector, push: bool) -> 
             && let Ok(pushed) = sync.push(store, running, &silent)
         {
             read.conflicts = pushed.conflicts.len();
+            read.reload = pushed.reload;
         }
         let differences = sync.differences().unwrap_or_default();
+        let mut unknown = sync.unknown();
+        if let Some(reference) = &read.reference {
+            unknown.retain(|path| {
+                !std::fs::read(game.join(path))
+                    .is_ok_and(|bytes| reference.is_default(path, &bytes))
+            });
+        }
         read.instance = Some(InstanceState {
             differences,
-            unknown: sync.unknown(),
+            unknown,
             mods: sync.unknown_mods(),
             running,
         });
@@ -322,7 +402,11 @@ fn read(project: &Project, store: &Store, inspector: &Inspector, push: bool) -> 
 
 impl Ide {
     pub fn new(project: Project, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        window.set_window_title(&format!("{} - Grindstone IDE", project.manifest.name));
+        let name = &project.manifest.name;
+        window.set_window_title(&match &project.local.trial {
+            Some(branch) => format!("{name} ({branch}) - Grindstone IDE"),
+            None => format!("{name} - Grindstone IDE"),
+        });
         let mut input =
             |hint: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(hint));
         let file_filter = input("Find a file");
@@ -330,6 +414,7 @@ impl Ide {
         let message = input("What did you change?");
         let search = input("Search on Modrinth and CurseForge");
         let console_filter = input("Filter the console");
+        let query = input("Search the pack");
         let mut subscriptions = vec![cx.observe_window_activation(window, |this, window, cx| {
             // Files may have changed in another program.
             if window.is_window_active() {
@@ -358,6 +443,14 @@ impl Ide {
                 this.filter_console(cx);
             }
         }));
+        subscriptions.push(cx.subscribe(&query, |this, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.find(cx);
+            }
+        }));
+        let weak = cx.weak_entity();
+        let trials = cx.new(|_| Trials::new(weak, &project));
+        subscriptions.push(cx.observe(&trials, |_, _, cx| cx.notify()));
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         subscriptions.push(cx.on_focus_lost(window, |this, window, cx| {
@@ -384,6 +477,12 @@ impl Ide {
             active: 0,
             server: Server::Missing,
             script_problems: Vec::new(),
+            unknown_ids: Vec::new(),
+            finder: Finder::new(query),
+            team: Team::default(),
+            trials,
+            watched: None,
+            _team_watch: Self::watch_team(window, cx),
             job: None,
             refreshing: Task::ready(()),
             _analysis: Task::ready(()),
@@ -393,6 +492,70 @@ impl Ide {
         ide.start_server(cx);
         ide.refresh(false, window, cx);
         ide
+    }
+
+    /// Follows the files on the disk, whoever changes them.
+    fn watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let game = prism()
+            .ok()
+            .and_then(|prism| Instance::find(&self.project, &prism))
+            .map(|instance| instance.game());
+        if self
+            .watched
+            .as_ref()
+            .is_some_and(|watched| watched.game == game)
+        {
+            return;
+        }
+        // Without it, the window still reads everything again when it is activated.
+        let Ok(watcher) = Watcher::new(&self.project.root, game.as_deref()) else {
+            return;
+        };
+        let changed = Arc::new(Mutex::new(Changed::default()));
+        let shared = Arc::downgrade(&changed);
+        std::thread::spawn(move || {
+            while let Some(shared) = shared.upgrade() {
+                if let Some(found) = watcher.wait(Duration::from_secs(1)) {
+                    let mut changed = shared.lock().unwrap();
+                    changed.project |= found.project;
+                    changed.instance |= found.instance;
+                }
+            }
+        });
+        let poll = cx.spawn_in(window, async move |this, cx| {
+            let mut last = Instant::now();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(300))
+                    .await;
+                let updated = this.update_in(cx, |this, window, cx| {
+                    let Some(watched) = &this.watched else { return };
+                    // A running operation is in the middle of its own changes.
+                    if this.job.is_some() {
+                        return;
+                    }
+                    let mut changed = watched.changed.lock().unwrap();
+                    // The game writes hundreds of files while it starts.
+                    let is_soon = this.game.is_active() && last.elapsed() < Duration::from_secs(8);
+                    if !changed.project && (!changed.instance || is_soon) {
+                        return;
+                    }
+                    let push = changed.project;
+                    *changed = Changed::default();
+                    drop(changed);
+                    last = Instant::now();
+                    this.refresh(push, window, cx);
+                });
+                if updated.is_err() {
+                    return;
+                }
+            }
+        });
+        self.watched = Some(Watched {
+            game,
+            changed,
+            _poll: poll,
+        });
     }
 
     /// Reads the project again, and sends it to the instance if asked.
@@ -415,9 +578,23 @@ impl Ide {
         match read.project {
             Ok(project) => self.project = project,
             Err(error) => {
+                let is_pack = |change: &Change| {
+                    change.status == Status::Conflict && crate::changes::is_pack(&change.path)
+                };
+                let message = if read.changes.iter().any(is_pack) {
+                    "You and the team changed the same mods: choose in Changes".to_owned()
+                } else {
+                    format!("{error:#}")
+                };
+                self.now.branch = read.branch;
+                self.now.changes = Rc::new(read.changes);
+                self.now.distance = read.distance;
+                self.now.merging = read.merging;
+                self.now.history = Rc::new(read.history);
+                self.now.unsaved = Rc::default();
                 problems.push(Problem {
                     severity: Severity::Error,
-                    message: format!("{error:#}"),
+                    message,
                     path: "pack.toml".into(),
                     line: 0,
                     column: 0,
@@ -452,7 +629,18 @@ impl Ide {
             jars: Arc::new(read.jars),
             missing: read.missing,
             problems,
+            unsaved: Rc::new(read.unsaved),
+            incoming: read.incoming,
+            branches: read.branches,
+            mentions: Arc::new(read.mentions),
+            reference: read.reference,
+            origins: Rc::new(read.origins),
+            unstable: Rc::new(read.unstable),
         };
+        self.watch(window, cx);
+        self.update_catalog(cx);
+        self.check_identifiers();
+        self.reload_game(read.reload, window, cx);
         let running = self
             .now
             .instance
@@ -463,6 +651,12 @@ impl Ide {
             self.follow_running(window, cx);
         }
         self.reload_tabs(window, cx);
+        let is_outdated = |tab: &OpenTab| matches!(&tab.content, Content::Summary(summary) if summary.is_unsaved());
+        if self.now.unsaved.is_empty()
+            && let Some(ix) = self.tabs.iter().position(is_outdated)
+        {
+            self.close_now(ix, cx);
+        }
         let found = |tab: &OpenTab| matches!(tab.content, Content::Missing(_));
         if self.now.missing == 0
             && let Some(ix) = self.tabs.iter().position(found)
@@ -470,6 +664,26 @@ impl Ide {
             self.close_now(ix, cx);
         }
         cx.notify();
+    }
+
+    pub fn check_identifiers(&mut self) {
+        self.unknown_ids = match &self.finder.catalog {
+            Some(catalog) => {
+                index::unknown_mods(&self.project, &self.now.jars, catalog, &self.now.mentions)
+            }
+            None => Vec::new(),
+        };
+    }
+
+    pub fn id_under_cursor(&self, cx: &gpui_kit::App) -> Option<String> {
+        let Content::Edit { editor, .. } = &self.tabs.get(self.active)?.content else {
+            return None;
+        };
+        let editor = editor.read(cx);
+        let position = editor.cursor_position();
+        let text = editor.text().to_string();
+        let line = text.lines().nth(position.line as usize)?;
+        index::id_at(line, position.character as usize).map(str::to_owned)
     }
 
     fn show_files(&mut self, files: &[String], cx: &mut Context<Self>) {
@@ -730,7 +944,7 @@ impl Ide {
         &mut self,
         path: &str,
         patch: &str,
-        instance: bool,
+        from_game: Option<Vec<String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -750,10 +964,9 @@ impl Ide {
             .into_iter()
             .map(|file| file.with_language(language(path)));
         let diff = cx.new(|cx| DiffState::new(files, cx).with_mode(DiffMode::Split));
-        let content = if instance {
-            Content::InstanceDiff(diff)
-        } else {
-            Content::Diff(diff)
+        let content = match from_game {
+            Some(keys) => Content::InstanceDiff(diff, Rc::new(keys)),
+            None => Content::Diff(diff),
         };
         self.show(path, content, window, cx);
     }
@@ -1143,6 +1356,7 @@ impl Ide {
         });
         let views = [
             (SideView::Explorer, "Explorer".to_owned()),
+            (SideView::Search, "Search".to_owned()),
             (SideView::Mods, "Mods".to_owned()),
             (
                 SideView::Changes,
@@ -1161,6 +1375,9 @@ impl Ide {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.side = view;
                     this.refresh(false, window, cx);
+                    if view == SideView::Search {
+                        this.show_finder(window, cx);
+                    }
                     cx.notify();
                 }))
         });
@@ -1177,6 +1394,7 @@ impl Ide {
             )
             .child(div().flex_1().min_h_0().child(match self.side {
                 SideView::Explorer => self.render_explorer(cx).into_any_element(),
+                SideView::Search => self.render_finder(cx).into_any_element(),
                 SideView::Mods => self.render_mods(cx).into_any_element(),
                 SideView::Changes => self.render_changes(cx).into_any_element(),
             }))
@@ -1201,6 +1419,16 @@ impl Ide {
                             .small()
                             .cleanable(true)
                             .aria_label("Find a file"),
+                    )
+                    .child(
+                        ui::tool(
+                            "defaults",
+                            IconName::Settings2,
+                            "Where the configs come from",
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.show("configs", Content::Defaults, window, cx);
+                        })),
                     )
                     .child(
                         ui::tool("new-file", IconName::Plus, "New file").on_click(cx.listener(
@@ -1306,11 +1534,18 @@ impl Ide {
             };
             type Action = fn(&mut Ide, String, &mut Window, &mut Context<Ide>);
             let new: Action = |ide, path, window, cx| ide.new_file(&path, window, cx);
-            let actions = [
+            let note: Action = |ide, path, window, cx| {
+                let target = path.trim_start_matches("content/").to_owned();
+                ide.edit_note(target, window, cx);
+            };
+            let mut actions = vec![
                 ("New file…", new, folder),
-                ("Rename or move…", Ide::rename, path.clone()),
-                ("Delete…", Ide::delete, path),
+                ("Rename or move…", Ide::rename as Action, path.clone()),
+                ("Delete…", Ide::delete, path.clone()),
             ];
+            if !entry.is_folder() && path.starts_with("content/") {
+                actions.push(("Note…", note, path));
+            }
             actions
                 .into_iter()
                 .fold(menu, |menu, (label, action, path)| {
@@ -1344,20 +1579,26 @@ impl Ide {
             return self.render_overview(cx).into_any_element();
         };
         match &tab.content {
-            Content::Edit { editor, .. } => Editor::new(editor)
-                .bordered(false)
-                .p_0()
-                .h(relative(1.))
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_size(cx.theme().mono_font_size)
-                .into_any_element(),
+            Content::Edit { editor, .. } => {
+                let editor = Editor::new(editor)
+                    .bordered(false)
+                    .p_0()
+                    .h(relative(1.))
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(cx.theme().mono_font_size);
+                v_flex()
+                    .size_full()
+                    .children(self.render_file_notes(&tab.path, cx))
+                    .child(div().flex_1().min_h_0().child(editor))
+                    .into_any_element()
+            }
             Content::Diff(diff) => Diff::new(diff)
                 .header_visible(false)
                 .soft_wrap(true)
                 .size_full()
                 .into_any_element(),
-            Content::InstanceDiff(diff) => self
-                .render_instance_diff(&tab.path, diff, cx)
+            Content::InstanceDiff(diff, keys) => self
+                .render_instance_diff(&tab.path, diff, keys, cx)
                 .into_any_element(),
             Content::Conflict { diff, .. } => {
                 self.render_conflict(&tab.path, diff, cx).into_any_element()
@@ -1366,6 +1607,15 @@ impl Ide {
             Content::AddMods => self.render_search(cx).into_any_element(),
             Content::Missing(missing) => self.render_missing(missing, cx).into_any_element(),
             Content::Crash(crash) => self.render_crash(crash, cx).into_any_element(),
+            Content::Item => self.render_item(&tab.path, cx).into_any_element(),
+            Content::Recipe => self.render_recipe(&tab.path, cx).into_any_element(),
+            Content::Summary(summary) => self.render_summary(summary, cx).into_any_element(),
+            Content::PackConflicts(conflicts) => {
+                self.render_pack_conflicts(conflicts, cx).into_any_element()
+            }
+            Content::Branches => self.render_branches(cx).into_any_element(),
+            Content::Defaults => self.render_defaults(cx).into_any_element(),
+            Content::Culprit => self.trials.clone().into_any_element(),
         }
     }
 
@@ -1389,7 +1639,8 @@ impl Ide {
                 cx,
             ))
             .child(ui::note(
-                "Open a file from the explorer, or launch the pack with F5.",
+                "Open a file from the explorer, search anything with Ctrl+P, or launch the pack \
+                 with F5.",
                 cx,
             ))
     }
@@ -1445,6 +1696,7 @@ impl Ide {
             self.script_problems
                 .iter()
                 .chain(&self.now.problems)
+                .chain(&self.unknown_ids)
                 .cloned()
                 .collect(),
         );
@@ -1569,7 +1821,7 @@ impl Ide {
             Some(job) => job.render().into_any_element(),
             None => h_flex()
                 .gap_3()
-                .child(format!("⎇ {}", self.now.branch))
+                .child(self.now.branch.clone())
                 .child(format!("Minecraft {} · {}", pack.minecraft, pack.loader))
                 .into_any_element(),
         };
@@ -1623,7 +1875,32 @@ impl Ide {
                     )),
                 )
                 .child(div().text_sm().child(self.project.manifest.name.clone()))
+                .when_some(self.project.local.trial.clone(), |this, branch| {
+                    this.child(ui::note(format!("Trying the branch {branch}"), cx))
+                        .child(
+                            Button::new("end-trial")
+                                .xsmall()
+                                .label("End this trial…")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.end_trial(window, cx)),
+                                ),
+                        )
+                })
                 .child(div().flex_1())
+                .when(self.now.distance.1 > 0 && !self.now.merging, |this| {
+                    let count = ui::count(self.now.distance.1, "version");
+                    this.child(
+                        Button::new("incoming")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ArrowDown)
+                            .label(format!("{count} from the team"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.side = SideView::Changes;
+                                cx.notify();
+                            })),
+                    )
+                })
                 .child(game)
                 .child(
                     ui::tool("settings", IconName::Settings, "Settings")
@@ -1676,6 +1953,8 @@ impl Render for Ide {
             .track_focus(&self.focus)
             .size_full()
             .on_action(cx.listener(Self::save))
+            .on_action(cx.listener(|this, _: &Find, window, cx| this.show_finder(window, cx)))
+            .on_action(cx.listener(|this, _: &LookUp, window, cx| this.look_up(window, cx)))
             .on_action(cx.listener(|this, _: &SaveAll, window, cx| this.save_all(window, cx)))
             .on_action(cx.listener(|this, _: &Launch, window, cx| this.launch(window, cx)))
             .on_action(cx.listener(|this, _: &Refresh, window, cx| this.refresh(false, window, cx)))

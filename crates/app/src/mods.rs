@@ -30,7 +30,7 @@ use crate::{
 
 impl Ide {
     /// Changes the project in the background, then shows the result.
-    fn change_mods<T: Send + 'static>(
+    pub fn change_mods<T: Send + 'static>(
         &mut self,
         label: impl Into<SharedString>,
         window: &mut Window,
@@ -199,6 +199,24 @@ impl Ide {
     }
 
     fn update_mod(&mut self, update: Available, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(note) = self.note_about(&update.key) else {
+            return self.install_update(update, window, cx);
+        };
+        let this = cx.weak_entity();
+        ui::confirm(
+            format!("Update {}?", update.name),
+            format!("There is a note about this mod: “{note}”"),
+            "Update anyway",
+            window,
+            cx,
+            move |window, cx| {
+                let update = update.clone();
+                let _ = this.update(cx, |this, cx| this.install_update(update, window, cx));
+            },
+        );
+    }
+
+    fn install_update(&mut self, update: Available, window: &mut Window, cx: &mut Context<Self>) {
         self.change_mods(
             format!("Updating {}", update.name),
             window,
@@ -368,6 +386,16 @@ impl Ide {
                                 cx.listener(|this, _, window, cx| this.check_updates(window, cx)),
                             )),
                     )
+                    .child(
+                        h_flex().child(
+                            Button::new("find-culprit")
+                                .small()
+                                .label("Find which mod causes a problem…")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_trials(window, cx);
+                                })),
+                        ),
+                    )
                     .when(self.now.missing > 0, |this| {
                         this.child(
                             Button::new("fetch")
@@ -385,7 +413,10 @@ impl Ide {
                             .cleanable(true)
                             .aria_label("Find a mod"),
                     )
-                    .child(ui::note(format!("{count} mods and packs"), cx)),
+                    .child(ui::note(
+                        ui::count_as(count, "mod or pack", "mods and packs"),
+                        cx,
+                    )),
             )
             .child(div().flex_1().min_h_0().child(list))
     }
@@ -429,7 +460,7 @@ impl Ide {
         let configs = main
             .map(|main| mods::related_files(&self.project, &main.id))
             .unwrap_or_default();
-        let (toggle, remove) = (key.to_owned(), key.to_owned());
+        let (toggle, remove, noted) = (key.to_owned(), key.to_owned(), key.to_owned());
         let disabled = entry.disabled;
         let actions = h_flex()
             .gap_2()
@@ -450,6 +481,18 @@ impl Ide {
                     .label(if disabled { "Enable" } else { "Disable" })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.set_disabled(toggle.clone(), !disabled, window, cx);
+                    })),
+            )
+            .child(
+                Button::new("note-mod")
+                    .small()
+                    .label(if entry.note.is_some() {
+                        "Change the note…"
+                    } else {
+                        "Add a note…"
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.edit_note(noted.clone(), window, cx);
                     })),
             )
             .child(
@@ -493,6 +536,7 @@ impl Ide {
                         )
                     }))
             })
+            .children(self.files_naming(key, cx))
             .overflow_y_scrollbar()
     }
 
