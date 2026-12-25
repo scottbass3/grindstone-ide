@@ -13,7 +13,7 @@ use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Progress, edit,
+    Progress, edit, git,
     pack::File,
     paths,
     project::{Project, files},
@@ -383,14 +383,9 @@ impl<'a> Sync<'a> {
         })
     }
 
-    /// The project's and the instance's versions of a file, as text.
-    pub fn texts(&self, path: &str) -> Result<(String, String)> {
-        let versions = self.versions(path)?;
-        let text = |bytes: Option<Vec<u8>>| {
-            String::from_utf8(bytes.unwrap_or_default())
-                .ok()
-                .context("this file is not text")
-        };
-        Ok((text(versions.project)?, text(versions.instance)?))
+    /// What the instance's version of a file changes to the project's.
+    pub fn patch(&self, path: &str) -> Result<String> {
+        let path = paths::safe(path)?;
+        git::compare(&self.project.content().join(path), &self.game.join(path))
     }
 }

@@ -311,6 +311,7 @@ pub fn stop(instance: &Path) -> Result<()> {
     if pid <= 1 {
         bail!("the game's process is unknown");
     }
+    let wrapper = parent(pid);
     // Lets the game save its world.
     unsafe { libc::kill(pid, libc::SIGTERM) };
     let start = Instant::now();
@@ -320,7 +321,47 @@ pub fn stop(instance: &Path) -> Result<()> {
         }
         sleep(Duration::from_millis(100));
     }
+    // Mods that watch for crashes from another program would report this stop as one.
+    for helper in programs_of(&instance.canonicalize()?) {
+        // The wrapper still has to record how the game ended.
+        if Some(helper) != wrapper {
+            unsafe { libc::kill(helper, libc::SIGTERM) };
+        }
+    }
     Ok(())
+}
+
+#[cfg(unix)]
+fn parent(pid: libc::pid_t) -> Option<libc::pid_t> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let line = status.lines().find_map(|line| line.strip_prefix("PPid:"))?;
+    line.trim().parse().ok()
+}
+
+/// What the game started and left behind, recognized by the variable Prism gives to it.
+#[cfg(target_os = "linux")]
+fn programs_of(instance: &Path) -> Vec<libc::pid_t> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let expected = [b"INST_DIR=", instance.as_os_str().as_bytes()].concat();
+    let Ok(processes) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    processes
+        .flatten()
+        .filter_map(|process| {
+            let pid: libc::pid_t = process.file_name().to_str()?.parse().ok()?;
+            let variables = fs::read(process.path().join("environ")).ok()?;
+            let is_child = variables
+                .split(|byte| *byte == 0)
+                .any(|found| found == expected);
+            (is_child && pid != std::process::id() as libc::pid_t).then_some(pid)
+        })
+        .collect()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn programs_of(_: &Path) -> Vec<libc::pid_t> {
+    Vec::new()
 }
 
 #[cfg(not(unix))]
@@ -408,4 +449,27 @@ fn prism_warnings(log: &Path) -> String {
         .iter()
         .map(|line| format!("\n{}", line.trim()))
         .collect()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_programs_of_an_instance() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .env("INST_DIR", folder.path())
+            .spawn()
+            .unwrap();
+        let found = programs_of(folder.path());
+        let of_another = programs_of(&folder.path().join("other"));
+        let its_parent = parent(child.id() as libc::pid_t);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(found, [child.id() as libc::pid_t]);
+        assert!(of_another.is_empty());
+        assert_eq!(its_parent, Some(std::process::id() as libc::pid_t));
+    }
 }

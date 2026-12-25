@@ -33,6 +33,14 @@ pub fn data() -> PathBuf {
         .map_or_else(|| platform_data().join("grindstone-ide"), PathBuf::from)
 }
 
+/// Where projects are created unless the user chooses another folder.
+pub fn projects() -> PathBuf {
+    match env::var_os("GRINDSTONE_HOME") {
+        Some(home) => PathBuf::from(home).join("projects"),
+        None => home().join("Grindstone"),
+    }
+}
+
 fn existing(candidates: Vec<PathBuf>) -> Vec<PathBuf> {
     candidates
         .into_iter()

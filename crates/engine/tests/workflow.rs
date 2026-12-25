@@ -139,15 +139,17 @@ impl Team {
     fn teammate(&self) -> Project {
         let shared = self.folder.path().join("shared.git");
         let status = Command::new("git")
-            .args(["init", "--quiet", "--bare", "--initial-branch=main"])
+            // Not the branch of the project, as on servers with other defaults.
+            .args(["init", "--quiet", "--bare", "--initial-branch=other"])
             .arg(&shared)
             .status()
             .unwrap();
         assert!(status.success());
         let repository = Repository::new(&self.project.root);
         repository.set_remote(shared.to_str().unwrap()).unwrap();
-        assert_eq!(repository.share().unwrap(), Update::Nothing);
         let folder = self.folder.path().join("teammate");
+        assert!(git::clone(shared.to_str().unwrap(), &folder).is_err());
+        assert_eq!(repository.share().unwrap(), Update::Nothing);
         git::clone(shared.to_str().unwrap(), &folder).unwrap();
         Project::open(&folder).unwrap()
     }

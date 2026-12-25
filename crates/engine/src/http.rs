@@ -21,6 +21,7 @@ const FILE_HOSTS: &[&str] = &[
     "cdn.modrinth.com",
     "edge.forgecdn.net",
     "mediafilez.forgecdn.net",
+    "registry.npmjs.org",
 ];
 
 fn describe(error: ureq::Error) -> anyhow::Error {

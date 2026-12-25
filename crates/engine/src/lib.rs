@@ -19,6 +19,7 @@ pub mod run;
 pub mod scripts;
 pub mod store;
 pub mod sync;
+pub mod typescript;
 pub mod version;
 pub mod wrapper;
 

@@ -17,6 +17,8 @@ use crate::{
     project::{LOCK, MANIFEST},
 };
 
+const MERGED: &str = "Combine my changes with the team's";
+
 #[derive(Clone)]
 pub struct Repository {
     root: PathBuf,
@@ -124,10 +126,68 @@ pub fn clone(address: &str, folder: &Path) -> Result<Repository> {
             .arg(folder),
         &[0],
     )?;
-    Ok(Repository::new(folder))
+    let repository = Repository::new(folder);
+    let checked = repository.check_out_only_branch().and_then(|()| {
+        if !folder.join(MANIFEST).exists() {
+            bail!("There is no Grindstone project at this address");
+        }
+        Ok(())
+    });
+    if let Err(error) = checked {
+        // Otherwise, trying again would fail because the folder is not empty.
+        fs::remove_dir_all(folder)?;
+        return Err(error);
+    }
+    Ok(repository)
+}
+
+/// Patch between two files that may not exist, outside of any repository.
+pub fn compare(before: &Path, after: &Path) -> Result<String> {
+    let existing = |path: &Path| {
+        if path.exists() {
+            path.to_owned()
+        } else {
+            PathBuf::from("/dev/null")
+        }
+    };
+    let mut command = command();
+    command
+        .args([
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-index",
+        ])
+        .args(["--src-prefix=a/", "--dst-prefix=b/", "--"])
+        .arg(existing(before))
+        .arg(existing(after));
+    let patch = run(&mut command, &[0, 1])?;
+    Ok(String::from_utf8_lossy(&patch).into_owned())
 }
 
 impl Repository {
+    /// Git leaves the folder empty when the default branch of the shared repository
+    /// has another name than the one that was sent there.
+    fn check_out_only_branch(&self) -> Result<()> {
+        if self
+            .git(&["rev-parse", "--quiet", "--verify", "HEAD"])
+            .is_ok()
+        {
+            return Ok(());
+        }
+        let branches = self.line(&[
+            "for-each-ref",
+            "--format=%(refname:lstrip=3)",
+            "refs/remotes/origin",
+        ])?;
+        let mut branches = branches.lines().filter(|name| *name != "HEAD");
+        if let (Some(branch), None) = (branches.next(), branches.next()) {
+            self.git(&["checkout", "--quiet", branch])?;
+        }
+        Ok(())
+    }
+
     pub fn new(root: &Path) -> Self {
         Self {
             root: root.to_owned(),
@@ -322,7 +382,7 @@ impl Repository {
         if received == 0 {
             return Ok(Update::Nothing);
         }
-        self.git_accepting(&["merge", "--quiet", "--no-edit", &upstream], &[0, 1])?;
+        self.git_accepting(&["merge", "--quiet", "-m", MERGED, &upstream], &[0, 1])?;
         if !self.is_merging() {
             return Ok(Update::Received(received));
         }
@@ -404,7 +464,7 @@ impl Repository {
         if let Some(path) = self.conflicts()?.first() {
             bail!("Resolve the conflict in {path} first");
         }
-        self.git(&["commit", "--quiet", "--no-edit"])?;
+        self.git(&["commit", "--quiet", "-m", MERGED])?;
         Ok(())
     }
 
