@@ -103,7 +103,7 @@ The layout follows IDE conventions: explorer on the left, editing tabs in the ce
 ### 3.2 Editing
 
 - **Configs**: text editor with syntax validation, and a form view when the structure is known. Comments and key order are preserved on save.
-- **KubeJS scripts**: highlighting, errors and completion. The types come from the pack's jars, without running the game (prototype 5, §11), or from ProbeJS, which generates them from the running game.
+- **KubeJS scripts**: highlighting, errors and completion. The IDE generates the types from the pack's jars, without running the game (prototype 5, §11). An export from ProbeJS, made in the running game, can complement them.
 - **CraftTweaker scripts**: highlighting at first, richer help later.
 - **Datapacks and resource packs**: validation of JSON and of references (missing item, tag or recipe).
 - **Specialized editors** (quests, visual recipes): later, as plugins.
@@ -581,7 +581,7 @@ NeoForge and Fabric from 1.21 onwards, with systematic testing on 1.21.1.
 - Minimal git: see changes, save, get, share, resolve a conflict
 - Cloning a project and rebuilding the same instance on a teammate's machine
 - Adding, removing and updating mods
-- Editing configs, datapacks and KubeJS scripts
+- Editing configs, datapacks and KubeJS scripts, with types generated from the jars
 - "Launch" button, console, simple crash analysis
 - Problems panel: dependencies, duplicates, syntax, wrong loader
 - Project → instance push with conflict detection, manual pull from the instance
@@ -624,6 +624,7 @@ Git project + lock + jar store  ◄── Instance import
 Jar inspection
    ├─► Dependencies ─► Problems panel
    ├─► Index ─► Navigation, reference validation
+   ├─► KubeJS types ─► Script completion and checking
    └─► Client/server detection ─► Server pack
 ```
 
@@ -637,7 +638,7 @@ Jar inspection
 | CurseForge API terms | Written confirmation; the core stays usable with Modrinth and local files |
 | Unstable or incomplete default configs | Prototype 3, then manual review as a fallback |
 | Variety of formats | Two families at first, whole-file comparison for the rest |
-| Dependency on Prism and ProbeJS | Isolate them behind an internal interface |
+| Dependency on Prism | Isolate it behind an internal interface |
 | Scripting tools missing on Fabric or recent versions | No core feature depends on them (§1.5) |
 | TypeScript server memory on a large pack | Generate only the classes scripts can reach (about 350 MB in prototype 5), allow stopping it during play |
 | Generated types drifting from KubeJS | Unknown conversions typed `any`, comparison with ProbeJS on each KubeJS version |
@@ -667,9 +668,9 @@ Jar inspection
 - Microsoft sign-in and game installation left to Prism Launcher at first, built into the IDE later.
 - NeoForge test pack: [Breizh Craft S2](https://github.com/Breizh-Esport/Breizh-craft-s2).
 - Project language: English, for the interface, the code and the documentation.
+- KubeJS types generated from the pack's jars by default, with a ProbeJS export as an optional complement.
 
 ### To be made
 
 1. **Fabric test pack**: a real pack on 1.21.1.
 2. **Proprietary plugins**: allow them through a written exception to the license, or not? To be settled before accepting outside contributions, because adding it later requires the agreement of all contributors. Such an exception cannot cover code taken from Zed: the two choices are therefore linked.
-3. **Source of the KubeJS types**: generating them from the jars by default, with a ProbeJS export as an optional complement, is recommended after prototype 5. To be confirmed by a comparison with a real export.
