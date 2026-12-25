@@ -125,7 +125,7 @@ The interface shows whether a piece of data comes from the game or from static a
 
 ### 3.4 Running
 
-- **Client**: launching is delegated to Prism Launcher, which already handles accounts, Java and libraries. It is called from the command line (`prismlauncher --launch <instance>`, with `--server <address>` if needed).
+- **Client**: launching is delegated to Prism Launcher, which already handles accounts, Java and libraries. It is called from the command line (`prismlauncher --launch <instance>`, with `--server <address>` or `--world <folder>` if needed). As Prism does not report what happens next, the IDE sets itself as the wrapper command of its instances: it starts Java, records the output and the exit code, and can be closed and reopened while the game runs (prototype 2, §11).
 - **Dedicated server**: launched directly by the IDE, with the right Java version, once the user has accepted the Minecraft EULA.
 - **Profiles**: for example "client", "server" or "client + local server".
 - **Hot reload**: KubeJS server scripts and datapacks reload with `/reload`. The IDE pushes these files while the game runs and flags the ones that require a restart.
@@ -547,6 +547,34 @@ What to plan for:
 
 Still to be tried: Windows, Minecraft running alongside, and dockable panels.
 
+#### Prototype 2 results (December 2026)
+
+Code in [`prototypes/launch`](../prototypes/launch), tried on Linux with Prism Launcher 11.1.1, NeoForge 1.21.1 and a small pack (KubeJS, Rhino and Create). **The IDE can create an instance, launch it and follow it to the end through Prism.**
+
+| Checked | Result |
+|---|---|
+| Creating an instance | Recognized by Prism, whether it is open or not |
+| From the request to the main menu | 25 to 32 s, including 3 to 7 s before Java starts |
+| Opening a world directly | Works with `--world` |
+| Error in a KubeJS script | Shown with its file and line |
+| Missing mod dependency | Detected, although the game stays open on an error screen |
+| Mod that crashes at startup | Detected, with the cause |
+| Stopping from the tool | 0.4 to 1 s, world saved |
+| Tool closed during play | The game continues and the tool picks it up again, with the full log |
+| Prism killed during play | The game and its log continue |
+
+What to plan for:
+
+- **Prism's exit code is not enough**: when Prism is already open, the command returns at once, without saying whether the game started. The wrapper is what makes the follow-up reliable.
+- **The wrapper must stay in place**: Prism refuses to launch the instance if the executable is missing. The IDE must keep it at a stable path, and remove it from the instances when it is uninstalled.
+- **Every component must be listed**, including LWJGL: Prism checks dependencies at launch but does not add them. The game then stops with an unclear Java error.
+- **"Ready" does not mean "working"**: with broken mods, the log goes through the same stages as a normal start.
+- **A healthy start already logs errors**, 3 in the test: narrator, Realms, offline account. The console needs a list of harmless messages, otherwise they hide the real ones.
+- **A forced stop looks like a crash** if the request is not recorded: Java returns code 143.
+- **First launch of a version**: the prototype relies on version metadata that Prism has already downloaded. The IDE must fetch it, or have Prism do so.
+
+Still to be tried: Windows, where the wrapper and stopping work differently, a signed-in account (the tests ran offline), Fabric, a large pack, a crash during play and a crash of Java itself.
+
 #### Prototype 5 results (December 2026)
 
 Code in [`prototypes/static-types`](../prototypes/static-types), tried on Linux with the installed Breizh Craft S2 (410 jars in `mods`, 831 with nested ones). **Types good enough for the pack's scripts can be generated without running the game.**
@@ -638,7 +666,7 @@ Jar inspection
 | CurseForge API terms | Written confirmation; the core stays usable with Modrinth and local files |
 | Unstable or incomplete default configs | Prototype 3, then manual review as a fallback |
 | Variety of formats | Two families at first, whole-file comparison for the rest |
-| Dependency on Prism | Isolate it behind an internal interface |
+| Dependency on Prism | Isolate it behind an internal interface: prototype 2 uses only its command line, two instance files, its version metadata and the wrapper command |
 | Scripting tools missing on Fabric or recent versions | No core feature depends on them (§1.5) |
 | TypeScript server memory on a large pack | Generate only the classes scripts can reach (about 350 MB in prototype 5), allow stopping it during play |
 | Generated types drifting from KubeJS | Unknown conversions typed `any`, comparison with ProbeJS on each KubeJS version |
