@@ -1,6 +1,10 @@
 //! Launching the pack, its console and its crashes.
 
-use std::{collections::BTreeSet, rc::Rc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    rc::Rc,
+    time::{Duration, SystemTime},
+};
 
 use gpui_kit::component::{
     ActiveTheme as _, IconName, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _,
@@ -21,7 +25,7 @@ use grindstone_engine::{
     log::{Level, Record},
     mods, reload,
     run::{self, Event, Follower, Instance},
-    scripts,
+    scripts::{self, Said},
     sync::Reload,
 };
 
@@ -41,6 +45,8 @@ struct Line {
 pub struct Game {
     /// `None` when the game is not running.
     pub stage: Option<SharedString>,
+    /// The game was asked to read the scripts again.
+    is_reloading: bool,
     lines: Vec<Line>,
     /// Lines that match the filters.
     shown: Rc<Vec<Line>>,
@@ -55,6 +61,7 @@ impl Game {
     pub fn new(filter: Entity<InputState>) -> Self {
         Self {
             stage: None,
+            is_reloading: false,
             lines: Vec::new(),
             shown: Rc::default(),
             longest: 0,
@@ -112,6 +119,10 @@ impl Ide {
         if !is_ready || what.is_empty() {
             return;
         }
+        if what.contains(&Reload::Server) || what.contains(&Reload::Client) {
+            self.game_problems.clear();
+            self.game.is_reloading = what.contains(&Reload::Server);
+        }
         let project = self.project.clone();
         cx.spawn_in(window, async move |this, cx| {
             let results = cx
@@ -130,7 +141,8 @@ impl Ide {
                 Ok(results) => {
                     for (what, result) in results {
                         match result {
-                            Ok(()) => ui::inform("Reloaded in the game", window, cx),
+                            // KubeJS answers before it reads anything.
+                            Ok(()) => ui::inform("The game is reloading", window, cx),
                             // Nothing went wrong: the user has something to do.
                             Err(error) if matches!(what, Reload::Assets | Reload::Restart) => {
                                 let note = Notification::info(format!("{error:#}"));
@@ -228,6 +240,7 @@ impl Ide {
         cx: &mut Context<Self>,
     ) {
         self.game.lines.clear();
+        self.game_problems.clear();
         self.game.stage = Some(stage.into());
         self.bottom = Bottom::Console;
         self.filter_console(cx);
@@ -272,7 +285,29 @@ impl Ide {
                         self.generate_types(window, cx);
                     }
                 }
-                Event::Record(record) => self.game.write_record(record),
+                Event::Record(record) => {
+                    match scripts::said(&record) {
+                        Some(Said::Loaded(path)) => {
+                            self.game_problems
+                                .retain(|(problem, _)| problem.path != path);
+                        }
+                        Some(Said::Failed(problem)) => {
+                            self.game_problems.retain(|(known, _)| *known != problem);
+                            self.game_problems.push((problem, SystemTime::now()));
+                        }
+                        Some(Said::Finished) if std::mem::take(&mut self.game.is_reloading) => {
+                            if self.game_problems.is_empty() {
+                                ui::inform("Reloaded in the game", window, cx);
+                            } else {
+                                self.bottom = Bottom::Problems;
+                                let message = "Reloaded, but the game found errors in the scripts";
+                                window.push_notification(Notification::warning(message), cx);
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.game.write_record(record);
+                }
                 Event::Error(line) => self.game.write(Level::Warn, line),
                 Event::Ended(outcome) => {
                     self.game

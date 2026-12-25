@@ -11,7 +11,7 @@ use std::{
 };
 
 use gpui_kit::component::{
-    IconName, Sizable as _, StyledExt as _,
+    Disableable as _, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
@@ -378,11 +378,18 @@ impl Trials {
             .ok()
             .and_then(Result::ok)
             .unwrap_or_else(|| keys.clone());
+        let enabled = |key: &str| {
+            let ide = self.ide.upgrade();
+            ide.is_some_and(|ide| ide.read(cx).project.is_enabled(key))
+        };
         let rows = keys
+            .into_iter()
+            .map(|key| (enabled(&key), key))
+            .collect::<Vec<_>>()
             .into_iter()
             .zip(names)
             .enumerate()
-            .map(|(ix, (key, name))| {
+            .map(|(ix, ((enabled, key), name))| {
                 let disabled = key.clone();
                 h_flex()
                     .gap_2()
@@ -400,7 +407,12 @@ impl Trials {
                     .child(
                         Button::new(("disable-culprit", ix))
                             .small()
-                            .label("Disable this mod")
+                            .label(if enabled {
+                                "Disable this mod"
+                            } else {
+                                "Disabled"
+                            })
+                            .disabled(!enabled)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let _ = this.ide.update(cx, |ide, cx| {
                                     ide.set_disabled(disabled.clone(), true, window, cx);

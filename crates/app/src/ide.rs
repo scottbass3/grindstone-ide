@@ -5,7 +5,7 @@ use std::{
     path::Path,
     rc::Rc,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use gpui_kit::component::{
@@ -251,6 +251,8 @@ pub struct Ide {
     pub active: usize,
     server: Server,
     script_problems: Vec<Problem>,
+    /// Errors of the scripts in the game, and when it told them.
+    pub game_problems: Vec<(Problem, SystemTime)>,
     /// Identifiers that belong to no mod.
     unknown_ids: Vec<Problem>,
     pub finder: Finder,
@@ -477,6 +479,7 @@ impl Ide {
             active: 0,
             server: Server::Missing,
             script_problems: Vec::new(),
+            game_problems: Vec::new(),
             unknown_ids: Vec::new(),
             finder: Finder::new(query),
             team: Team::default(),
@@ -637,6 +640,14 @@ impl Ide {
             origins: Rc::new(read.origins),
             unstable: Rc::new(read.unstable),
         };
+        let root = self.project.root.clone();
+        self.game_problems.retain(|(problem, told)| {
+            let modified = root
+                .join(&problem.path)
+                .metadata()
+                .and_then(|m| m.modified());
+            modified.is_ok_and(|modified| modified <= *told)
+        });
         self.watch(window, cx);
         self.update_catalog(cx);
         self.check_identifiers();
@@ -1693,8 +1704,10 @@ impl Ide {
 
     fn render_bottom(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let problems: Rc<Vec<Problem>> = Rc::new(
-            self.script_problems
+            self.game_problems
                 .iter()
+                .map(|(problem, _)| problem)
+                .chain(&self.script_problems)
                 .chain(&self.now.problems)
                 .chain(&self.unknown_ids)
                 .cloned()

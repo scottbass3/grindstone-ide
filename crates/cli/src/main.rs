@@ -496,7 +496,7 @@ fn main() -> Result<()> {
                 Reload::Server
             };
             reload::request(&instance.folder, &instance.game(), what)?;
-            println!("Reloaded");
+            println!("The game is reloading");
         }
         Command::Watch => watch(&cli.project, &store)?,
         Command::Find { query } => {
@@ -648,7 +648,7 @@ fn watch(folder: &Path, store: &Store) -> Result<()> {
             Ok((instance, pushed)) => {
                 for what in pushed.reload {
                     match reload::request(&instance.folder, &instance.game(), what) {
-                        Ok(()) => println!("Reloaded in the game"),
+                        Ok(()) => println!("The game is reloading"),
                         Err(error) => println!("{error:#}"),
                     }
                 }
