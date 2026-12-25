@@ -2,13 +2,13 @@
 
 An IDE for developing Minecraft modpacks, alone or as a team: mods, configs, datapacks and KubeJS scripts in one place, versioned with git and tried in the game with one button.
 
-It supports NeoForge and Fabric from Minecraft 1.21 onwards. This is an early version: see [what has not been tried yet](docs/design.md#step-3-results-december-2026).
+It is made for NeoForge and Fabric from Minecraft 1.21 onwards, and accepts Quilt, Forge and earlier versions. This is an early version: see [what has not been tried yet](docs/design.md#step-4-results-december-2026).
 
 ## What it does
 
-- **Import** a Prism, CurseForge or Modrinth App instance, or a plain folder. The instance is only read: the project is a copy.
+- **Import** a Prism, CurseForge or Modrinth App instance, a plain folder, or an archive. The instance is only read: the project is a copy.
 - **Edit** configs and scripts, with errors and completion for KubeJS generated from the mods of the pack.
-- **Manage mods**: search on Modrinth and CurseForge, add, update, disable, remove.
+- **Manage mods**: search on Modrinth and CurseForge, or give the address of a GitHub release. Add, update, disable, remove.
 - **Launch** the pack in its own test instance, follow the console, and see which mods a crash involves.
 - **Change it while it runs**: saved files reach the instance at once, and KubeJS reads server scripts again by itself.
 - **Search** files, mods, items, recipes and text together. The page of an item tells which mod adds it, what makes it, what uses it, and where your files name it.
@@ -20,7 +20,10 @@ It supports NeoForge and Fabric from Minecraft 1.21 onwards. This is an early ve
 - **Leave notes** on a mod or a file, for you and the team.
 - **Make variants** for a platform or a public: they only keep their differences and follow the pack for the rest.
 - **Prepare a version**: which mods a server needs, which files you may distribute and why, and what changed since the last version, for you to review.
-- **Build and publish** archives for Modrinth and CurseForge, and a server pack. Nothing is sent without your confirmation.
+- **Build and publish** archives for Modrinth, CurseForge and GitHub Releases, and a server pack. Nothing is sent without your confirmation.
+- **Update a server**, on this computer or through SSH: only what changed is sent, and worlds are left alone.
+- **Move to another version** of Minecraft or another loader, after seeing which mods exist there.
+- **Add plugins**: checks, commands, forms and ways to send the pack, with the permissions that you allow. [Write your own](docs/plugins.md).
 
 ## Building
 
@@ -35,6 +38,8 @@ The same features exist on the command line:
 ```bash
 cargo run --release -p grindstone-cli -- --help
 ```
+
+Grindstone can also install and start the game without Prism Launcher. This needs an application accepted by Microsoft and Mojang, which it [does not have yet](docs/platform-access.md).
 
 Mods that are only on CurseForge need your own API key, from [console.curseforge.com](https://console.curseforge.com). It is kept in the keychain of your computer. Without a key, Grindstone lists the files to download by hand.
 
@@ -62,6 +67,7 @@ Mod files are not in the project. They are stored once per computer, outside of 
 | [`crates/kube-types`](crates/kube-types) | KubeJS types read from the jars |
 | [`crates/cli`](crates/cli) | The `grindstone` command |
 | [`crates/app`](crates/app) | The application |
+| [`examples/plugins`](examples/plugins) | Plugins to start from |
 | [`prototypes`](prototypes) | Throwaway experiments made before the first version |
 
 The reasons behind these choices are in the [design document](docs/design.md).

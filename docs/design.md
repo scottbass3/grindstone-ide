@@ -35,7 +35,7 @@ In both cases, some are not developers. The application keeps the look and landm
 
 ### 1.4 Out of scope
 
-- Building another launcher: launching is delegated to an existing one. Built-in sign-in and game installation may come later (§11, step 4).
+- Building another launcher for players. The IDE can start the game by itself (§11, step 4), but only for the test instances of a project.
 - Developing Java mods: IntelliJ already does this.
 - Hosting or redistributing mods: no mirror, no proxy.
 - Managing player-side updates: the IDE produces the archive, then CurseForge, Modrinth and launchers take over.
@@ -43,7 +43,9 @@ In both cases, some are not developers. The application keeps the look and landm
 
 ### 1.5 Supported versions
 
-**NeoForge and Fabric, from Minecraft 1.21 onwards.** A project targets a single loader and a single Minecraft version. Forge, Quilt and earlier versions may come later.
+**NeoForge and Fabric, from Minecraft 1.21 onwards**, are what the IDE is made for. A project targets a single loader and a single Minecraft version.
+
+Since step 4, NeoForge from 1.20.5, Fabric and Quilt from 1.14, and Forge from 1.12 are accepted too. The IDE tells which combinations were tried, and what is missing on the others.
 
 Scripting tools do not cover this whole range (checked on Modrinth, December 2026):
 
@@ -125,7 +127,7 @@ The interface shows whether a piece of data comes from the game or from static a
 
 ### 3.4 Running
 
-- **Client**: launching is delegated to Prism Launcher, which already handles accounts, Java and libraries. It is called from the command line (`prismlauncher --launch <instance>`, with `--server <address>` or `--world <folder>` if needed). As Prism does not report what happens next, the IDE sets itself as the wrapper command of its instances: it starts Java, records the output and the exit code, and can be closed and reopened while the game runs (prototype 2, §11).
+- **Client**: launching is delegated to Prism Launcher when it is installed, because it already handles accounts, Java and libraries. The IDE can also do it alone (§11, step 4). Prism is called from the command line (`prismlauncher --launch <instance>`, with `--server <address>` or `--world <folder>` if needed). As Prism does not report what happens next, the IDE sets itself as the wrapper command of its instances: it starts Java, records the output and the exit code, and can be closed and reopened while the game runs (prototype 2, §11).
 - **Dedicated server**: launched directly by the IDE, with the right Java version, once the user has accepted the Minecraft EULA.
 - **Profiles**: for example "client", "server" or "client + local server".
 - **Hot reload**: KubeJS server scripts and datapacks reload with `/reload`. The IDE pushes these files while the game runs and flags the ones that require a restart.
@@ -303,7 +305,7 @@ The result is expressed per environment (required, optional, unsupported), with 
 
 ### 6.1 Providers
 
-Modrinth and CurseForge first, GitHub Releases next, plus local files added by hand.
+Modrinth, CurseForge, GitHub Releases, and local files added by hand.
 
 **Matching across platforms:**
 
@@ -313,7 +315,7 @@ Modrinth and CurseForge first, GitHub Releases next, plus local files added by h
 ### 6.2 CurseForge API
 
 - **Key, at first**: each user supplies their own. It is stored in the system keychain, never in the project, because the terms forbid sharing it. Without a key, Modrinth and local files keep working.
-- **Key, later**: once the software is developed, request a key issued for Grindstone, as Prism Launcher has. It would be added to official builds at compile time and kept out of the repository. Users could still replace it with their own.
+- **Key, later**: request a key issued for Grindstone, as Prism Launcher has ([steps](platform-access.md)). Official builds receive it at compile time, and it stays out of the repository. Users can still replace it with their own.
 - **Cache**: the jar store is a **local, private** cache, like the files a launcher keeps. The tool offers no mirror, no proxy and no sharing of the store between users.
 - **Distribution disabled**: if a mod's author has turned off access for third-party applications, the API does not give access to the file. The IDE opens the mod's page, the user downloads it, then the IDE imports it and checks its hash if the lock file knows it. Before that, the IDE can look for the same file on Modrinth by its hash, as Prism Launcher does.
 
@@ -343,7 +345,7 @@ The Modrinth App database is not a public format and changes often. It is read i
 
 If the instance comes from a pack published by someone else, its origin is kept and recalled before publishing: importing a pack does not grant the right to republish it.
 
-`.mrpack` and CurseForge archives may follow the same path later.
+`.mrpack` files, CurseForge archives and exported Prism instances follow the same path. A CurseForge archive only has the numbers of its mods: it needs a key.
 
 ---
 
@@ -429,11 +431,9 @@ The result is "compliant", "to be checked" or "blocking", with its justification
 
 The core defines internal interfaces from the start: config formats, mod providers, editing views, problem analyzers, deployment targets.
 
-The **public plugin API** comes once these interfaces have been proven by built-in features. A plugin runs third-party code: declared permissions and user consent will be needed.
+The **public plugin API** came in step 4, once these interfaces had been proven by built-in features. A plugin is written in JavaScript and adds commands, checks, forms for a config file, and ways to send the pack. It runs third-party code: it declares its permissions, and does nothing before the user allows them. See [the guide](plugins.md).
 
-To be evaluated: `gpui-shell`, shipped with gpui-kit, loads JavaScript extensions and grants them each capability explicitly.
-
-First candidates: deployment to a hosting provider, dedicated view for a mod's config, quest editor.
+Next candidates: deployment to a hosting provider, quest editor. The second needs views richer than a form.
 
 ---
 
@@ -512,7 +512,8 @@ The IDE, its engine and its command line are under **GPL-3.0-or-later**. Any mod
 | Topic | Choice |
 |---|---|
 | **Pakku** | Independent tool, no compatibility planned |
-| **Launching** | Prism Launcher first, for its command-line interface. It also handles the Microsoft account and game installation |
+| **Launching** | Prism Launcher first, for its command-line interface. It also handles the Microsoft account and game installation. The IDE can do both itself since step 4 |
+| **Plugins** | JavaScript, in QuickJS (MIT) through rquickjs (MIT) |
 | **GPUI and gpui-kit versions** | Pinned, upgraded deliberately and together |
 
 ---
@@ -809,6 +810,59 @@ Other loaders and earlier versions, plugin API, deployment, GitHub Releases, arc
 - It also means storing sign-in tokens securely, and managing Java, libraries and loader installation.
 - Game files come from Mojang's servers and are never redistributed.
 
+#### Step 4 results (December 2026)
+
+Tried on Linux with the same copy of Breizh Craft for NeoForge, and with packs of two or three files for the other loaders. Nobody signed in: the application is not registered yet. Signing in was tried with a small server on the same computer that answers like Microsoft and Mojang, and the game was started offline.
+
+| Checked | Result |
+|---|---|
+| Launcher of the IDE, NeoForge 21.1.228 | Installed in 33 s, with the files Prism Launcher already had. The client it prepares is identical to Prism's, byte for byte. The real pack reached its main menu in 3 min 26 |
+| Other loaders, on 1.21.1 | Main menu in 21 s with Fabric 0.20.1, and 29 s with Quilt 0.20.0-beta.9 |
+| Forge 47.4.32, on 1.20.1 | Installed in 50 s with its downloads, Java 17 included. Main menu in 31 s |
+| Default configs without Prism | Both launches on the three small packs and the real one. On the real pack, no world opened: the welcome screen of a mod was waiting for an answer, as in step 2, and the IDE says so |
+| Prism Launcher | Still starts the same pack, with the choice made in the settings |
+| Versions that suit the pack | Every loader and version at once, in 3.5 s. The most favorable move, to 26.1.2, keeps 188 of the 409 mods. 136 have no version there, and 85 are not known by Modrinth |
+| Archive import | The Modrinth archive of the pack gives the same 415 files, by their hash, and the same configs, in 3.5 s |
+| Deployment to a folder | 830 files the first time, in 2.4 s. The second time, nothing to send |
+| Plugins | Two examples: a check, a command, a form and a message to Discord. The form changed a config of the real pack, and the check appeared among its problems. The message was not sent |
+
+What it taught:
+
+- **A mod can claim a loader it does not work with.** A NeoForge jar with a leftover description for Fabric stopped the game. The IDE named it as the suspect.
+- **Loader versions cannot be sorted as text**: a beta that comes first in a list can be years older than the stable one. The IDE sorts them by their numbers.
+- **Forge and NeoForge build a part of the game on each computer**, with their own tools. The IDE runs them as their installer describes, and checks the hash of what they produce.
+- **A pack can write nothing**: nearly empty packs found mistakes that a pack of 400 mods had hidden.
+
+Choices made on the way:
+
+- **Plugins run in QuickJS**, a small JavaScript interpreter inside the engine, rather than in `gpui-shell`. They work the same on the command line, and only reach what they are given: no file outside of the pack, no program, and only the servers they declared.
+- **A plugin that changes has to be allowed again.** The guide is in [plugins.md](plugins.md).
+- **Prism Launcher stays the default** when it is installed. The IDE starts the game itself when someone signs in without Prism, or when it is chosen in the settings.
+- **Offline play needs an account** that signed in once, as with other launchers.
+- **A deployment only deletes what a former one brought.** Worlds and files of the server are left alone, and replaced configs are kept in a folder.
+- **Quilt uses the mods of Fabric** when they have no version of their own.
+
+Waiting for someone else:
+
+- **CurseForge's key** and **Microsoft's sign-in** are written, and off in builds without them. Only the person responsible for the project can ask for them: the steps are in [platform-access.md](platform-access.md).
+
+Not tried yet:
+
+- signing in with a real account, and playing online with the launcher of the IDE;
+- large packs on Fabric, Quilt and Forge, and any other version of the game. The IDE shows which combinations were tried;
+- moving a real pack to another version, then starting it;
+- importing a CurseForge archive with a real key, or an archive made by someone else;
+- sending to a real server through SSH, publishing a real release on GitHub, and installing the servers of Quilt and Forge;
+- Windows and macOS, as after the previous steps.
+
+Limits:
+
+- **Forge before its installers of 2020**, mostly on Minecraft 1.12 and older, needs Prism Launcher;
+- opening a world by itself needs Minecraft 1.20. Before that, looking for the culprit of a problem that appears in a world is not possible;
+- types for KubeJS come from the jars for NeoForge only. Elsewhere, they come from ProbeJS;
+- moving a pack changes its mods, not its configs or scripts: they have to be reviewed;
+- a plugin cannot open a page of its own, beyond a form for one file.
+
 ### Dependencies between features
 
 ```
@@ -863,8 +917,9 @@ Jar inspection
 - No compatibility with Pakku.
 - Importing existing instances from the first version.
 - Player-side updates out of scope.
-- CurseForge key supplied by each user at first; a key for Grindstone requested once the software is developed.
-- Microsoft sign-in and game installation left to Prism Launcher at first, built into the IDE later.
+- CurseForge key supplied by each user at first; a key for Grindstone to be requested, the code being ready for it.
+- Microsoft sign-in and game installation left to Prism Launcher by default, and possible in the IDE once the application is accepted.
+- Plugins in JavaScript, without access to the computer, allowed one by one by the user.
 - NeoForge test pack: [Breizh Craft S2](https://github.com/Breizh-Esport/Breizh-craft-s2).
 - Project language: English, for the interface, the code and the documentation.
 - KubeJS types generated from the pack's jars by default, with a ProbeJS export as an optional complement.
