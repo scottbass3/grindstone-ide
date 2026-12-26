@@ -932,6 +932,10 @@ impl Repository {
 
     /// Keeps one whole side of a conflict.
     pub fn choose(&self, path: &str, mine: bool) -> Result<()> {
+        // Without a conflict, git has no side to give and the file would be deleted.
+        if !self.conflicts()?.iter().any(|conflict| conflict == path) {
+            bail!("There is no conflict in {path}");
+        }
         let side = if mine { ":2" } else { ":3" };
         let target = self.root.join(paths::safe(path)?);
         match self.show(side, path) {

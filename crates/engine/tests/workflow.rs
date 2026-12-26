@@ -429,6 +429,8 @@ fn changes_of_the_team_are_merged() {
     );
     assert!(mine.finish_merge().is_err());
     mine.choose(script, false).unwrap();
+    assert!(mine.choose("pack.toml", true).is_err());
+    assert!(mine.choose(script, true).is_err());
     mine.finish_merge().unwrap();
     assert_eq!(read(&team.project.root, script), "// theirs\n");
     mine.share().unwrap();
