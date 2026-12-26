@@ -103,6 +103,15 @@ pub fn safe(path: &str) -> Result<&Path> {
     Ok(path)
 }
 
+/// The text with simple line endings, and whether it had those of Windows. A mix is left as is.
+pub fn simple_lines(text: String) -> (String, bool) {
+    let windows = text.matches("\r\n").count();
+    if windows == 0 || windows != text.matches('\n').count() {
+        return (text, false);
+    }
+    (text.replace("\r\n", "\n"), true)
+}
+
 /// Replaces a file in one step, so that a crash never leaves half of it.
 pub fn write(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
     let folder = path.parent().context("no parent folder")?;
@@ -122,6 +131,9 @@ pub struct Settings {
     /// `prism`, `own`, or nothing to choose by itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launcher: Option<String>,
+    /// Whether a merge starts with the changes that are not in conflict.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub apply_non_conflicting: bool,
 }
 
 impl Settings {

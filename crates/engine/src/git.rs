@@ -49,6 +49,16 @@ pub struct Change {
     pub staged: Staged,
 }
 
+/// A file in conflict.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Versions {
+    pub base: String,
+    pub ours: String,
+    pub theirs: String,
+    /// Whether ours has the line endings of Windows, to write the result alike.
+    pub windows_lines: bool,
+}
+
 impl Change {
     /// Git does not follow it yet, or only since it was staged.
     pub fn is_new(&self) -> bool {
@@ -932,6 +942,53 @@ impl Repository {
             }
             _ => edit::merge(path, &base, &ours, &theirs),
         }
+    }
+
+    /// The three versions of a file in conflict, with simple line endings.
+    pub fn versions(&self, path: &str) -> Result<Versions> {
+        if !self.conflicts()?.iter().any(|conflict| conflict == path) {
+            bail!("There is no conflict in {path}");
+        }
+        let read = |side: &str| -> Result<Option<(String, bool)>> {
+            let Some(bytes) = self.show(side, path) else {
+                return Ok(None);
+            };
+            let text = String::from_utf8(bytes).ok().context("it is not a text")?;
+            Ok(Some(paths::simple_lines(text)))
+        };
+        // Both sides can have added the file.
+        let (base, _) = read(":1")?.unwrap_or_default();
+        let (Some((ours, windows_lines)), Some((theirs, _))) = (read(":2")?, read(":3")?) else {
+            bail!("one side deleted it");
+        };
+        let current = fs::read(self.root.join(paths::safe(path)?)).unwrap_or_default();
+        if !current
+            .split(|c| *c == b'\n')
+            .any(|line| line.starts_with(b"<<<<<<<"))
+        {
+            bail!("it has no conflict markers left. If you resolved it elsewhere, run git add");
+        }
+        Ok(Versions {
+            base,
+            ours,
+            theirs,
+            windows_lines,
+        })
+    }
+
+    /// Name of what is being merged, for people.
+    pub fn merged_name(&self) -> Option<String> {
+        let path = self
+            .line(&[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "MERGE_MSG",
+            ])
+            .ok()?;
+        let message = fs::read_to_string(path).ok()?;
+        let name = message.lines().next()?.split('\'').nth(1)?;
+        Some(name.to_owned())
     }
 
     /// Writes the result of a conflict solved by the user.

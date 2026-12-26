@@ -23,6 +23,7 @@ pub mod java;
 pub mod lab;
 pub mod launcher;
 pub mod log;
+pub mod merge;
 pub mod modrinth;
 pub mod mods;
 pub mod pack;

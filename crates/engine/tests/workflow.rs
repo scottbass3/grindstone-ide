@@ -434,6 +434,14 @@ fn changes_of_the_team_are_merged() {
     mine.commit_all("Mine").unwrap();
     assert_eq!(share(&mine), Update::Conflicts(vec![script.into()]));
     assert!(mine.finish_merge().is_err());
+    let versions = mine.versions(script).unwrap();
+    assert_eq!(
+        (versions.ours.as_str(), versions.theirs.as_str()),
+        ("// mine\n", "// theirs\n")
+    );
+    assert!(!versions.windows_lines);
+    assert_eq!(mine.merged_name().as_deref(), Some("origin/main"));
+    assert!(mine.versions("pack.toml").is_err());
     mine.choose(script, false).unwrap();
     assert!(mine.choose("pack.toml", true).is_err());
     assert!(mine.choose(script, true).is_err());
