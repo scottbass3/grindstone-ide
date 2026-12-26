@@ -377,8 +377,18 @@ Git provides the exchange; the IDE adapts it to modpacks. **No server of our own
 | `pack.toml` | Merge by mod, with an explicit message: "Alice updated Create, Bob removed it" |
 | `pack.lock` | Regenerated from the merge, keeping the versions already pinned |
 | Known configs | Key by key merge |
-| Scripts | Classic text merge |
+| Scripts and other texts | Line by line, then in three panes when both sides changed the same lines |
 | Binaries (NBT structures, textures) | Choose one of the two versions |
+
+**The three panes follow the merge tool of IntelliJ IDEA**: ours on the left, theirs on the right, and between them the result, which can be edited.
+
+- The result starts as the common ancestor. Each change is accepted or ignored from the side that made it, and links show where it goes.
+- Changes that only one side made are applied together, from one side or both. A preference does it when the merge opens.
+- The two sides of a conflict can both be accepted: the second one goes below the first.
+- A simple conflict, where the two sides changed different words, is resolved on request. Numbers, versions and identifiers such as `minecraft:stone` count as one word, because half of one with half of another makes no sense.
+- Undo brings back the decisions along with the text.
+
+Not taken from IntelliJ: ignoring whitespace, and resolving conflicts with the help of the language.
 
 A merge without git conflicts can still break the pack, for example if a dependency was removed. The IDE therefore reruns the Problems panel checks after each merge.
 
@@ -458,7 +468,7 @@ Division of work, as found in the code in December 2026:
 | Code editor, highlighting, find in file | gpui-kit (Tree-sitter) | Missing grammars: JSON5, ZenScript |
 | Completion, hover, rename, diagnostics | Display in gpui-kit | **LSP client**: start the server and connect the two. About 400 lines in the prototype, with `lsp-types` |
 | Diff display, unified or side by side | gpui-kit | Computing pack-specific differences |
-| Git conflicts: current, incoming or both | gpui-kit | Merging by key and by mod (§7.3) |
+| Git conflicts in three panes | Our own, on the editor of gpui-kit | Merging by key and by mod (§7.3) |
 | Git operations | `git` executable | Interface: changes, commit, branches, history |
 | Lossless editing of TOML, JSON and JSON5 | `toml_edit`, for the positions in TOML files | Editing by text ranges, and the JSON5 parser. About 700 lines in prototype 4 |
 | Log console | gpui-kit virtual lists | Filters and links to files |

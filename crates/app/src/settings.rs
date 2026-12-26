@@ -1,7 +1,7 @@
 //! Preferences of this computer.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::{
         Arc,
@@ -12,6 +12,7 @@ use std::{
 use gpui_kit::component::{
     Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     h_flex,
     input::{Input, InputState},
     scroll::ScrollableElement as _,
@@ -67,8 +68,10 @@ pub fn open(window: &mut Window, cx: &mut App) {
             .default_value(prism.unwrap_or_default())
     });
     let launcher = Rc::new(RefCell::new(settings.launcher));
+    let apply = Rc::new(Cell::new(settings.apply_non_conflicting));
     window.open_alert_dialog(cx, move |dialog, _, cx| {
         let (new_prism, new_launcher) = (prism.clone(), launcher.clone());
+        let (applied, new_apply) = (apply.clone(), apply.clone());
         let saved = secrets.clone();
         let choices = LAUNCHERS.map(|(value, label)| {
             let launcher = launcher.clone();
@@ -111,6 +114,16 @@ pub fn open(window: &mut Window, cx: &mut App) {
                     .child("Prism Launcher folder")
                     .child(Input::new(&prism).aria_label("Prism Launcher folder")),
             )
+            .child(ui::header("Merging", cx))
+            .child(
+                Checkbox::new("apply-non-conflicting")
+                    .label("Start merges with the changes that are not in conflict")
+                    .checked(apply.get())
+                    .on_change(move |checked, window, _| {
+                        applied.set(*checked);
+                        window.refresh();
+                    }),
+            )
             .child(ui::header("Mods", cx))
             .child(secret(0))
             .child(ui::note(key_note, cx))
@@ -137,6 +150,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
                 let mut settings = Settings::load();
                 settings.prism = (!folder.is_empty()).then(|| folder.into());
                 settings.launcher.clone_from(&new_launcher.borrow());
+                settings.apply_non_conflicting = new_apply.get();
                 let saved = settings.save().and_then(|()| {
                     for (secret, _, input) in saved.iter() {
                         let text = input.read(cx).value();

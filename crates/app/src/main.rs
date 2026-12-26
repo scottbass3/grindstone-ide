@@ -5,6 +5,7 @@ mod find;
 mod game;
 mod ide;
 mod lsp;
+mod merge;
 mod mods;
 mod plugins;
 mod release;
@@ -16,11 +17,34 @@ mod ui;
 mod versions;
 mod welcome;
 
-use std::{ffi::OsString, path::PathBuf};
+use std::{borrow::Cow, ffi::OsString, path::PathBuf};
 
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
-use gpui_kit::{Anchor, App, AppContext as _, TaskExt as _, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{
+    Anchor, App, AppContext as _, AssetSource, SharedString, TaskExt as _, WindowBounds,
+    WindowOptions, px, size,
+};
 use grindstone_engine::wrapper;
+
+gpui_kit::assets::icon_assets!(ExtraIcons, [ChevronsLeft, ChevronsRight, WandSparkles]);
+
+/// The icons of the components, and a few more.
+struct Icons;
+
+impl AssetSource for Icons {
+    fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        match ExtraIcons.load(path)? {
+            Some(icon) => Ok(Some(icon)),
+            None => gpui_kit::assets::Assets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
+        let mut paths = gpui_kit::assets::Assets.list(path)?;
+        paths.extend(ExtraIcons.list(path)?);
+        Ok(paths)
+    }
+}
 
 /// Opens a project, or the welcome screen.
 pub fn open_window(project: Option<PathBuf>, cx: &mut App) {
@@ -44,17 +68,16 @@ fn main() -> anyhow::Result<()> {
     }
     let project = arguments.first().map(PathBuf::from);
 
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            gpui_kit::component::set_locale("en");
-            ide::init(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
-            // The default, top right, covers the buttons of the active tab.
-            Theme::global_mut(cx).notification.placement = Anchor::BottomRight;
-            open_window(project, cx);
-            cx.activate(true);
-        });
+    gpui_kit::application().with_assets(Icons).run(move |cx| {
+        gpui_kit::init(cx);
+        gpui_kit::component::set_locale("en");
+        ide::init(cx);
+        merge::init(cx);
+        Theme::change(ThemeMode::Dark, None, cx);
+        // The default, top right, covers the buttons of the active tab.
+        Theme::global_mut(cx).notification.placement = Anchor::BottomRight;
+        open_window(project, cx);
+        cx.activate(true);
+    });
     Ok(())
 }

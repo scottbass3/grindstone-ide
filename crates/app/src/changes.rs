@@ -403,10 +403,11 @@ impl Ide {
             return self.show_pack_conflicts(window, cx);
         }
         if change.status == Status::Conflict {
-            if self.show_conflict(&change.path, window, cx).is_err() {
-                let message =
-                    "This file cannot be merged: keep one side with the buttons of its row";
-                ui::fail(message, window, cx);
+            if let Err(error) = self.show_conflict(&change.path, window, cx) {
+                let message = format!(
+                    "This file cannot be merged: {error:#}. Its row has buttons to keep one side"
+                );
+                ui::fail(&message, window, cx);
             }
             return;
         }

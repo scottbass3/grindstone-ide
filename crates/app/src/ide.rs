@@ -55,6 +55,7 @@ use crate::{
     find::Finder,
     game::Game,
     lsp::{self, Client, ScriptProvider},
+    merge::{MergeEvent, MergeView},
     plugins::Form,
     release::State,
     settings,
@@ -100,7 +101,7 @@ pub enum Content {
     /// What the game changed, with the keys when the format can tell.
     InstanceDiff(Entity<DiffState>, Rc<Vec<String>>),
     Conflict {
-        diff: Entity<DiffState>,
+        merge: Entity<MergeView>,
         _subscription: Subscription,
     },
     Mod,
@@ -118,6 +119,16 @@ pub enum Content {
     Versions,
     Plugins,
     Form(Box<Form>),
+}
+
+impl Content {
+    fn is_unsaved(&self, cx: &App) -> bool {
+        match self {
+            Self::Edit { dirty, .. } => *dirty,
+            Self::Conflict { merge, .. } => merge.read(cx).is_modified(),
+            _ => false,
+        }
+    }
 }
 
 pub struct Crash {
@@ -322,12 +333,7 @@ fn language(path: &str) -> &'static str {
 
 /// The text with simple line endings, and whether the file has Windows ones. A mix is left as is.
 fn read_text(path: &Path) -> std::io::Result<(String, bool)> {
-    let text = std::fs::read_to_string(path)?;
-    let windows = text.matches("\r\n").count();
-    if windows == 0 || windows != text.matches('\n').count() {
-        return Ok((text, false));
-    }
-    Ok((text.replace("\r\n", "\n"), true))
+    Ok(paths::simple_lines(std::fs::read_to_string(path)?))
 }
 
 fn is_script(path: &str) -> bool {
@@ -1074,26 +1080,53 @@ impl Ide {
         self.show(path, content, window, cx);
     }
 
-    /// Fails when the file has no conflict markers, for example when one side deleted it.
+    /// Fails when the file cannot be merged, for example when one side deleted it.
     pub fn show_conflict(
         &mut self,
         path: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
-        let text = std::fs::read_to_string(self.project.root.join(path))?;
-        let file = DiffFile::parse_conflicts(path.to_owned(), &text)
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
-        anyhow::ensure!(!file.conflicts().is_empty(), "no conflict markers");
-        let file = file.with_language(language(path));
-        let diff = cx.new(|cx| DiffState::new([file], cx).with_mode(DiffMode::Split));
-        let subscription = cx.observe(&diff, |_, _, cx| cx.notify());
+        let is_open =
+            |tab: &OpenTab| tab.path == path && matches!(tab.content, Content::Conflict { .. });
+        if let Some(ix) = self.tabs.iter().position(is_open) {
+            self.activate(ix, window, cx);
+            return Ok(());
+        }
+        let repository = Repository::new(&self.project.root);
+        let versions = repository.versions(path)?;
+        let names = [
+            repository.branch()?,
+            repository
+                .merged_name()
+                .unwrap_or_else(|| "incoming".into()),
+        ];
+        let is_applied = paths::Settings::load().apply_non_conflicting;
+        let merge =
+            cx.new(|cx| MergeView::new(&versions, language(path), names, is_applied, window, cx));
+        let file = path.to_owned();
+        let subscription = cx.subscribe_in(
+            &merge,
+            window,
+            move |this, _, event: &MergeEvent, window, cx| match event {
+                MergeEvent::Apply(text) => this.save_merge(&file, text, window, cx),
+                MergeEvent::Cancel => this.close_merge(&file, cx),
+            },
+        );
         let content = Content::Conflict {
-            diff,
+            merge,
             _subscription: subscription,
         };
         self.show(path, content, window, cx);
         Ok(())
+    }
+
+    fn close_merge(&mut self, path: &str, cx: &mut Context<Self>) {
+        let is_open =
+            |tab: &OpenTab| tab.path == path && matches!(tab.content, Content::Conflict { .. });
+        if let Some(ix) = self.tabs.iter().position(is_open) {
+            self.close_now(ix, cx);
+        }
     }
 
     fn update_dirty(&mut self, target: &Entity<EditorState>, cx: &mut Context<Self>) {
@@ -1174,15 +1207,13 @@ impl Ide {
         }
     }
 
-    fn has_unsaved(&self) -> bool {
-        self.tabs
-            .iter()
-            .any(|tab| matches!(tab.content, Content::Edit { dirty: true, .. }))
+    fn has_unsaved(&self, cx: &App) -> bool {
+        self.tabs.iter().any(|tab| tab.content.is_unsaved(cx))
     }
 
     /// Called when the window is about to close.
     pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.has_unsaved() {
+        if !self.has_unsaved(cx) {
             return true;
         }
         ui::confirm(
@@ -1198,8 +1229,9 @@ impl Ide {
 
     pub fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(ix) else { return };
-        if matches!(tab.content, Content::Edit { dirty: true, .. }) {
+        if tab.content.is_unsaved(cx) {
             let (this, path) = (cx.weak_entity(), tab.path.clone());
+            let kind = std::mem::discriminant(&tab.content);
             ui::confirm(
                 "Close without saving?",
                 format!("{path} has changes that are not saved."),
@@ -1208,7 +1240,10 @@ impl Ide {
                 cx,
                 move |_, cx| {
                     let _ = this.update(cx, |this, cx| {
-                        if let Some(ix) = this.editing(&path) {
+                        let same = |tab: &OpenTab| {
+                            tab.path == path && std::mem::discriminant(&tab.content) == kind
+                        };
+                        if let Some(ix) = this.tabs.iter().position(same) {
                             this.close_now(ix, cx);
                         }
                     });
@@ -1231,29 +1266,20 @@ impl Ide {
         cx.notify();
     }
 
-    fn save_merge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(OpenTab {
-            path,
-            content: Content::Conflict { diff, .. },
-        }) = self.tabs.get(self.active)
-        else {
-            return;
-        };
-        let (path, Some(text)) = (path.clone(), diff.read(cx).resolved_text(path)) else {
-            return;
-        };
-        let is_dirty =
-            |ix: usize| matches!(self.tabs[ix].content, Content::Edit { dirty: true, .. });
-        if self.editing(&path).is_some_and(is_dirty) {
+    fn save_merge(&mut self, path: &str, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let is_edited = self
+            .editing(path)
+            .is_some_and(|ix| self.tabs[ix].content.is_unsaved(cx));
+        if is_edited {
             let message = "This file has unsaved changes in another tab";
             window.push_notification(Notification::warning(message), cx);
             return;
         }
-        if let Err(error) = Repository::new(&self.project.root).resolve(&path, &text) {
+        if let Err(error) = Repository::new(&self.project.root).resolve(path, text) {
             ui::fail(&format!("{error:#}"), window, cx);
             return;
         }
-        self.close_now(self.active, cx);
+        self.close_merge(path, cx);
         self.refresh(false, window, cx);
         ui::inform(format!("{path}: conflict resolved"), window, cx);
     }
@@ -1704,9 +1730,7 @@ impl Ide {
             Content::InstanceDiff(diff, keys) => self
                 .render_instance_diff(&tab.path, diff, keys, cx)
                 .into_any_element(),
-            Content::Conflict { diff, .. } => {
-                self.render_conflict(&tab.path, diff, cx).into_any_element()
-            }
+            Content::Conflict { merge, .. } => merge.clone().into_any_element(),
             Content::Mod => self.render_mod(&tab.path, cx).into_any_element(),
             Content::AddMods => self.render_search(cx).into_any_element(),
             Content::Missing(missing) => self.render_missing(missing, cx).into_any_element(),
@@ -1751,52 +1775,6 @@ impl Ide {
                  with F5.",
                 cx,
             ))
-    }
-
-    fn render_conflict(
-        &self,
-        path: &str,
-        diff: &Entity<DiffState>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let state = diff.read(cx);
-        let total = state
-            .files()
-            .first()
-            .map_or(0, |file| file.conflicts().len());
-        let resolved = (0..total)
-            .filter(|ix| state.conflict_resolution(path, *ix).is_some())
-            .count();
-        v_flex()
-            .size_full()
-            .child(
-                h_flex()
-                    .flex_none()
-                    .p_2()
-                    .gap_3()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(div().flex_1().text_sm().child(format!(
-                        "“Current” is your branch, “Incoming” is the one being merged. Resolved: {resolved} of {total}"
-                    )))
-                    .child(
-                        Button::new("save-merge")
-                            .primary()
-                            .small()
-                            .label("Mark as resolved")
-                            .when(resolved < total, |button| {
-                                use gpui_kit::component::Disableable as _;
-                                button.disabled(true)
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| this.save_merge(window, cx))),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(Diff::new(diff).soft_wrap(true).size_full()),
-            )
     }
 
     fn render_bottom(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1983,7 +1961,7 @@ impl Ide {
                 .child(
                     ui::tool("projects", IconName::ArrowLeft, "Projects").on_click(cx.listener(
                         |this, _, window, cx| {
-                            if this.has_unsaved() {
+                            if this.has_unsaved(cx) {
                                 let message =
                                     "Save your files before leaving the project (Ctrl+Shift+S)";
                                 window.push_notification(Notification::warning(message), cx);
