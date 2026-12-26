@@ -220,11 +220,11 @@ impl Welcome {
     fn clone_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.weak_entity();
         ui::ask(
-            "Get a shared project",
-            "Your team shares it through a git repository, for example on GitHub or GitLab.",
+            "Clone a repository",
+            "The git repository of a project, for example on GitHub or GitLab.",
             "Address of the repository",
             String::new(),
-            "Get",
+            "Clone",
             window,
             cx,
             move |address, window, cx| {
@@ -236,7 +236,7 @@ impl Welcome {
                     let folder = paths::projects().join(name);
                     ui::run(
                         this,
-                        "Getting the project",
+                        "Cloning the repository",
                         window,
                         cx,
                         move |progress| {
@@ -270,7 +270,7 @@ impl Welcome {
             )
             .child(
                 Button::new("clone")
-                    .label("Get a shared project…")
+                    .label("Clone a repository…")
                     .icon(IconName::Globe)
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, window, cx| this.clone_project(window, cx))),

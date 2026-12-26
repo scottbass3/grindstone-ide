@@ -361,7 +361,11 @@ Git provides the exchange; the IDE adapts it to modpacks. **No server of our own
 
 ### 7.2 Accessible git
 
-- Common actions in plain language: save a version, get changes, share, create a branch. The full git commands remain available.
+- **The words of git**: stage, commit, push, pull, merge, branch. What is learned here serves everywhere else, and the documentation of git applies. An earlier version used words of its own ("save a version", "get", "share"), which had to be translated back for anyone who knew git.
+- **The Changes view follows the git panel of Zed**: tracked and untracked files with a box to stage them, the commit message below, and one button that offers the next useful contact with the remote (fetch, pull, push or publish the branch). When nothing is staged, tracked files are committed.
+- `pack.toml` and `pack.lock` are always staged together, because a mod is in both.
+- The last commit can be undone until it is pushed.
+- What the game changed stays in its own section, with its own words: it is not git's.
 - **Readable summary** of changes, reused for commits, reviews and the changelog:
 
   > Create updated, 2 mods added, 3 recipes changed, 1 config changed

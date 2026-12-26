@@ -438,8 +438,8 @@ fn write_changelog(
     let since = since
         .or_else(|| changelog::since(project, &repository))
         .context(
-            "No previous version was found: change the version of the pack, or tell which saved \
-             version to compare with --since",
+            "No previous version was found: change the version of the pack, or tell which commit \
+             to compare with --since",
         )?;
     let lines = summary::compare(project, &repository, &since, None, store, inspector)?;
     changelog::save(project, &changelog::write(project, &lines))?;
@@ -505,7 +505,7 @@ fn publish_version(
     let changelog = changelog::read(pack).context("Use \"changelog\" first, then review it")?;
     let repository = Repository::new(&pack.root);
     if !repository.changes()?.is_empty() {
-        bail!("Save the project first, for this version to be found again later");
+        bail!("Commit your changes first, for this version to be found again later");
     }
     let review = review(project, store, inspector, target);
     if review.errors() > 0 {

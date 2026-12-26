@@ -15,7 +15,7 @@ It is made for NeoForge and Fabric from Minecraft 1.21 onwards, and accepts Quil
 - **Find the culprit** of a crash or a bug: the game is launched with fewer and fewer mods, in a throwaway instance.
 - **Sort the configs**: those you customized, those that are exactly what the mods write, and those left by a mod that is gone.
 - **Choose** what to keep from the files the game changed, and never see again the values it changes on its own.
-- **Share**: save versions, get those of the team, and read what changed in plain words. When two people change the same mod, choose mod by mod.
+- **Work with git**: stage, commit, push and pull without leaving the window, and read what changed in plain words. When two people change the same mod, choose mod by mod.
 - **Try a branch** in another window, with its own instance.
 - **Leave notes** on a mod or a file, for you and the team.
 - **Make variants** for a platform or a public: they only keep their differences and follow the pack for the rest.

@@ -14,7 +14,7 @@ use gpui_kit::component::{
     diff::{Diff, DiffFile, DiffMode, DiffState},
     h_flex, h_resizable,
     highlighter::{Diagnostic, DiagnosticSeverity},
-    input::{Editor, EditorState, Input, InputEvent, InputState, Position},
+    input::{Editor, EditorState, Input, InputEvent, InputState, Position, TextareaState},
     list::ListItem,
     menu::PopupMenuItem,
     notification::Notification,
@@ -33,7 +33,7 @@ use gpui_kit::{
 use grindstone_engine::{
     crash,
     defaults::{Origin, Reference},
-    git::{Branch, Change, PackConflict, Repository, SavedVersion, Status},
+    git::{Branch, Change, Commit, PackConflict, Repository, Status},
     index::{self, Mentions},
     jar::{Inspector, Jar},
     launcher::Launcher,
@@ -191,14 +191,17 @@ pub struct Snapshot {
     pub distance: (usize, usize),
     pub merging: bool,
     pub remote: Option<String>,
-    pub history: Rc<Vec<SavedVersion>>,
+    /// Whether the branch is on the remote.
+    pub published: bool,
+    pub can_uncommit: bool,
+    pub history: Rc<Vec<Commit>>,
     pub instance: Option<InstanceState>,
     pub jars: Arc<HashMap<String, Arc<Jar>>>,
     pub missing: usize,
     problems: Vec<Problem>,
-    /// Changes since the last saved version, in words.
-    pub unsaved: Rc<Vec<Line>>,
-    /// Files that the team changed, with their author.
+    /// What the next commit changes, in words.
+    pub next: Rc<Vec<Line>>,
+    /// Files changed by the commits to pull, with their author.
     pub incoming: BTreeMap<String, String>,
     pub branches: Vec<Branch>,
     pub mentions: Arc<Mentions>,
@@ -226,14 +229,16 @@ struct Read {
     distance: (usize, usize),
     merging: bool,
     remote: Option<String>,
-    history: Vec<SavedVersion>,
+    published: bool,
+    can_uncommit: bool,
+    history: Vec<Commit>,
     instance: Option<InstanceState>,
     jars: HashMap<String, Arc<Jar>>,
     missing: usize,
     problems: Vec<Problem>,
     conflicts: usize,
     reload: BTreeSet<Reload>,
-    unsaved: Vec<Line>,
+    next: Vec<Line>,
     incoming: BTreeMap<String, String>,
     branches: Vec<Branch>,
     mentions: Mentions,
@@ -257,7 +262,11 @@ pub struct Ide {
     items: Vec<TreeItem>,
     file_filter: Entity<InputState>,
     pub mod_filter: Entity<InputState>,
-    pub message: Entity<InputState>,
+    /// Message of the next commit.
+    pub message: Entity<TextareaState>,
+    /// Files being staged one after the other, and how many times.
+    pub staged: Task<()>,
+    pub staging: usize,
     pub search: Entity<InputState>,
     pub found: Rc<Vec<Found>>,
     pub updates: HashMap<String, grindstone_engine::mods::Available>,
@@ -350,6 +359,8 @@ fn read(project: &Project, store: &Store, inspector: &Inspector, push: bool) -> 
         distance: repository.distance().unwrap_or_default(),
         merging: repository.is_merging(),
         remote: repository.remote(),
+        published: repository.is_published(),
+        can_uncommit: repository.can_uncommit(),
         history: repository.history(30).unwrap_or_default(),
         instance: None,
         jars: HashMap::new(),
@@ -357,7 +368,7 @@ fn read(project: &Project, store: &Store, inspector: &Inspector, push: bool) -> 
         problems: Vec::new(),
         conflicts: 0,
         reload: BTreeSet::new(),
-        unsaved: Vec::new(),
+        next: Vec::new(),
         incoming: repository.incoming().unwrap_or_default(),
         branches: repository.branches().unwrap_or_default(),
         mentions: Mentions::default(),
@@ -397,8 +408,12 @@ fn read(project: &Project, store: &Store, inspector: &Inspector, push: bool) -> 
             column: 0,
         });
     }
-    if !read.merging {
-        read.unsaved = summary::compare(project, &repository, "HEAD", None, store, inspector)
+    if !read.merging && !read.changes.is_empty() {
+        read.next = repository
+            .next()
+            .and_then(|next| {
+                summary::compare(project, &repository, "HEAD", Some(&next), store, inspector)
+            })
             .unwrap_or_default();
     }
     read.mentions = index::mentions(project);
@@ -455,11 +470,15 @@ impl Ide {
             |hint: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(hint));
         let file_filter = input("Find a file");
         let mod_filter = input("Find a mod");
-        let message = input("What did you change?");
         let search =
             input("Search on Modrinth and CurseForge, or paste the address of a GitHub release");
         let console_filter = input("Filter the console");
         let query = input("Search the pack");
+        let message = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(3, 8)
+                .placeholder("Commit message")
+        });
         let mut subscriptions = vec![cx.observe_window_activation(window, |this, window, cx| {
             // Files may have changed in another program.
             if window.is_window_active() {
@@ -478,8 +497,14 @@ impl Ide {
         );
         subscriptions.push(
             cx.subscribe_in(&message, window, |this, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.save_version(window, cx);
+                if matches!(
+                    event,
+                    InputEvent::PressEnter {
+                        secondary: true,
+                        ..
+                    }
+                ) {
+                    this.commit(window, cx);
                 }
             }),
         );
@@ -514,6 +539,8 @@ impl Ide {
             file_filter,
             mod_filter,
             message,
+            staged: Task::ready(()),
+            staging: 0,
             search,
             found: Rc::default(),
             updates: HashMap::new(),
@@ -621,6 +648,22 @@ impl Ide {
         });
     }
 
+    /// A side can also be chosen from the list of changes, or in another program.
+    fn close_resolved(&mut self, cx: &mut Context<Self>) {
+        let is_conflict = |tab: &OpenTab| matches!(tab.content, Content::Conflict { .. });
+        if !self.tabs.iter().any(is_conflict) {
+            return;
+        }
+        // What was read in the background can be older than the conflict.
+        let Ok(left) = Repository::new(&self.project.root).conflicts() else {
+            return;
+        };
+        let is_resolved = |tab: &OpenTab| is_conflict(tab) && !left.contains(&tab.path);
+        while let Some(ix) = self.tabs.iter().position(is_resolved) {
+            self.close_now(ix, cx);
+        }
+    }
+
     fn apply(&mut self, read: Read, window: &mut Window, cx: &mut Context<Self>) {
         let mut problems = read.problems;
         match read.project {
@@ -630,7 +673,7 @@ impl Ide {
                     change.status == Status::Conflict && crate::changes::is_pack(&change.path)
                 };
                 let message = if read.changes.iter().any(is_pack) {
-                    "You and the team changed the same mods: choose in Changes".to_owned()
+                    "Merge conflict in the list of mods: resolve it in Changes".to_owned()
                 } else {
                     format!("{error:#}")
                 };
@@ -639,7 +682,7 @@ impl Ide {
                 self.now.distance = read.distance;
                 self.now.merging = read.merging;
                 self.now.history = Rc::new(read.history);
-                self.now.unsaved = Rc::default();
+                self.now.next = Rc::default();
                 problems.push(Problem {
                     severity: Severity::Error,
                     message,
@@ -672,12 +715,14 @@ impl Ide {
             distance: read.distance,
             merging: read.merging,
             remote: read.remote,
+            published: read.published,
+            can_uncommit: read.can_uncommit,
             history: Rc::new(read.history),
             instance: read.instance,
             jars: Arc::new(read.jars),
             missing: read.missing,
             problems,
-            unsaved: Rc::new(read.unsaved),
+            next: Rc::new(read.next),
             incoming: read.incoming,
             branches: read.branches,
             mentions: Arc::new(read.mentions),
@@ -708,8 +753,9 @@ impl Ide {
             self.follow_running(window, cx);
         }
         self.reload_tabs(window, cx);
-        let is_outdated = |tab: &OpenTab| matches!(&tab.content, Content::Summary(summary) if summary.is_unsaved());
-        if self.now.unsaved.is_empty()
+        self.close_resolved(cx);
+        let is_outdated = |tab: &OpenTab| matches!(&tab.content, Content::Summary(summary) if summary.is_uncommitted());
+        if self.now.changes.is_empty()
             && let Some(ix) = self.tabs.iter().position(is_outdated)
         {
             self.close_now(ix, cx);
@@ -1378,7 +1424,7 @@ impl Ide {
         let this = cx.weak_entity();
         ui::confirm(
             format!("Delete {path}?"),
-            "What was in the last saved version can be brought back from Changes.",
+            "What was in the last commit can be restored from Changes.",
             "Delete",
             window,
             cx,
@@ -1731,13 +1777,13 @@ impl Ide {
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(div().flex_1().text_sm().child(format!(
-                        "“Current” is yours, “Incoming” is from the team. Settled: {resolved} of {total}"
+                        "“Current” is your branch, “Incoming” is the one being merged. Resolved: {resolved} of {total}"
                     )))
                     .child(
                         Button::new("save-merge")
                             .primary()
                             .small()
-                            .label("Keep this result")
+                            .label("Mark as resolved")
                             .when(resolved < total, |button| {
                                 use gpui_kit::component::Disableable as _;
                                 button.disabled(true)
@@ -1949,11 +1995,11 @@ impl Ide {
                 )
                 .child(div().text_sm().child(self.project.manifest.name.clone()))
                 .when_some(self.project.local.trial.clone(), |this, branch| {
-                    this.child(ui::note(format!("Trying the branch {branch}"), cx))
+                    this.child(ui::note(format!("Worktree of {branch}"), cx))
                         .child(
                             Button::new("end-trial")
                                 .xsmall()
-                                .label("End this trial…")
+                                .label("Remove this worktree…")
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.end_trial(window, cx)),
                                 ),
@@ -1965,13 +2011,13 @@ impl Ide {
                 })
                 .child(div().flex_1())
                 .when(self.now.distance.1 > 0 && !self.now.merging, |this| {
-                    let count = ui::count(self.now.distance.1, "version");
+                    let count = ui::count(self.now.distance.1, "commit");
                     this.child(
                         Button::new("incoming")
                             .ghost()
                             .xsmall()
                             .icon(IconName::ArrowDown)
-                            .label(format!("{count} from the team"))
+                            .label(format!("{count} to pull"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.side = SideView::Changes;
                                 cx.notify();

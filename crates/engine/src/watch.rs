@@ -42,7 +42,8 @@ fn sort(path: &Path, root: &Path, game: Option<&Path>) -> Changed {
         let inside = inside.to_string_lossy().replace('\\', "/");
         changed.project = [MANIFEST, LOCK, RULES].contains(&inside.as_str())
             || inside.starts_with("content/") && !inside.starts_with("content/.probe")
-            // The reference moves when a version is saved or received.
+            // These change when something is staged, committed or received.
+            || inside == ".git/index"
             || inside.starts_with(".git/refs/")
             || inside == ".git/HEAD";
     }

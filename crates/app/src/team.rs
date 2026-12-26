@@ -1,4 +1,4 @@
-//! Working with others: what changed in words, choices mod by mod, branches and notes.
+//! Working with others: summaries, conflicts mod by mod, branches and notes.
 
 use std::{collections::BTreeMap, rc::Rc, time::Duration};
 
@@ -27,18 +27,18 @@ use crate::{
     ui,
 };
 
-/// Time between two looks at the shared repository.
+/// Time between two fetches.
 const CONTACT: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Default)]
 pub struct Team {
-    /// Why the shared repository could not be reached last time.
+    /// Why the last fetch failed.
     pub unreachable: Option<SharedString>,
     /// Sides chosen in the list of mods: `true` for mine.
     choices: BTreeMap<String, bool>,
 }
 
-/// What changed between two versions.
+/// What changed between two commits.
 pub struct Summary {
     pub title: String,
     pub before: String,
@@ -48,14 +48,13 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// Whether it tells what is not saved yet.
-    pub fn is_unsaved(&self) -> bool {
+    pub fn is_uncommitted(&self) -> bool {
         self.before == "HEAD" && self.after.is_none()
     }
 }
 
 impl Ide {
-    /// Looks regularly at what the team shared, without changing the project.
+    /// Fetches regularly, without changing the project.
     pub fn watch_team(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -97,7 +96,7 @@ impl Ide {
         let inspector = self.inspector.clone();
         ui::run(
             self,
-            "Comparing versions",
+            "Comparing",
             window,
             cx,
             move |_| {
@@ -124,15 +123,15 @@ impl Ide {
         );
     }
 
-    pub fn show_version(
+    pub fn show_commit(
         &mut self,
-        version: &git::SavedVersion,
+        commit: &git::Commit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let before = Repository::new(&self.project.root).before(&version.id);
-        let title = format!("{} · {}", version.message, version.author);
-        self.summarize(title, before, Some(version.id.clone()), window, cx);
+        let before = Repository::new(&self.project.root).before(&commit.id);
+        let title = format!("{} · {}", commit.message, commit.author);
+        self.summarize(title, before, Some(commit.id.clone()), window, cx);
     }
 
     fn open_line(
@@ -213,7 +212,7 @@ impl Ide {
             .overflow_y_scrollbar()
     }
 
-    /// Opens the page to choose, mod by mod, between mine and the team's.
+    /// Opens the page to choose, mod by mod, between ours and theirs.
     pub fn show_pack_conflicts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.team.choices.clear();
         match Repository::new(&self.project.root).pack_conflicts(&BTreeMap::new()) {
@@ -258,8 +257,8 @@ impl Ide {
                         }))
                 };
             let (mine, theirs) = (
-                side("keep-mine", "Keep mine", true, cx),
-                side("take-theirs", "Take the team's", false, cx),
+                side("keep-mine", "Use ours", true, cx),
+                side("take-theirs", "Use theirs", false, cx),
             );
             v_flex()
                 .w_full()
@@ -270,7 +269,7 @@ impl Ide {
                 .rounded(cx.theme().radius)
                 .child(div().font_semibold().child(conflict.name.clone()))
                 .child(ui::note(format!("You {}.", conflict.mine), cx))
-                .child(ui::note(format!("The team {}.", conflict.theirs), cx))
+                .child(ui::note(format!("They {}.", conflict.theirs), cx))
                 .child(h_flex().gap_2().pt_1().child(mine).child(theirs))
         });
         let rows: Vec<_> = rows.collect();
@@ -287,10 +286,10 @@ impl Ide {
                 div()
                     .text_xl()
                     .font_semibold()
-                    .child("You and the team changed the same mods"),
+                    .child("Merge conflict in the list of mods"),
             )
             .child(ui::note(
-                "Every other change to the list of mods, yours and theirs, is already combined.",
+                "Every other change to the list of mods, yours and theirs, is already merged.",
                 cx,
             ))
             .children(rows)
@@ -298,7 +297,7 @@ impl Ide {
                 h_flex().child(
                     Button::new("settle")
                         .primary()
-                        .label(format!("Use these choices ({settled} of {total})"))
+                        .label(format!("Mark as resolved ({settled} of {total})"))
                         .disabled(settled < total)
                         .on_click(cx.listener(|this, _, window, cx| this.settle_pack(window, cx))),
                 ),
@@ -310,8 +309,7 @@ impl Ide {
         let this = cx.weak_entity();
         ui::ask(
             "New branch",
-            "A branch keeps your work apart from the team's until you bring it in. What you have \
-             now follows you there.",
+            "It starts from the current commit. Your uncommitted changes follow you there.",
             "new quests",
             String::new(),
             "Create",
@@ -330,8 +328,8 @@ impl Ide {
     fn switch_branch(&mut self, branch: String, window: &mut Window, cx: &mut Context<Self>) {
         self.save_all(window, cx);
         self.receive(
-            "Changing branch",
-            "Branch changed",
+            "Switching branches",
+            "Branch switched",
             window,
             cx,
             move |repository| {
@@ -345,7 +343,7 @@ impl Ide {
         let project = self.project.clone();
         ui::run(
             self,
-            format!("Opening {branch} in its own folder"),
+            format!("Creating a worktree of {branch}"),
             window,
             cx,
             move |_| trial::open(&project, &branch),
@@ -356,10 +354,10 @@ impl Ide {
     pub fn end_trial(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.weak_entity();
         ui::confirm(
-            "Delete this copy?",
-            "The copy of the project made to try this branch is deleted, with its instance and \
-             the worlds in it. The branch and your own project stay as they are.",
-            "Delete",
+            "Remove this worktree?",
+            "This copy of the project is deleted, with its instance and the worlds in it. The \
+             branch and your own project stay as they are.",
+            "Remove",
             window,
             cx,
             move |window, cx| {
@@ -367,7 +365,7 @@ impl Ide {
                     let project = this.project.clone();
                     ui::run(
                         this,
-                        "Deleting the copy",
+                        "Removing the worktree",
                         window,
                         cx,
                         move |_| trial::close(&project, Launcher::open().ok().as_ref()),
@@ -378,13 +376,13 @@ impl Ide {
         );
     }
 
-    fn combine_branch(&mut self, branch: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn merge_branch(&mut self, branch: String, window: &mut Window, cx: &mut Context<Self>) {
         self.receive(
-            "Combining branches",
-            "This branch has nothing new",
+            "Merging",
+            "Already up to date",
             window,
             cx,
-            move |repository| repository.combine(&branch),
+            move |repository| repository.merge_branch(&branch),
         );
     }
 
@@ -405,10 +403,10 @@ impl Ide {
     pub fn render_branches(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         type Action = fn(&mut Ide, String, &mut Window, &mut Context<Ide>);
         let actions: [(&'static str, Action); 4] = [
-            ("What it changes", Ide::compare_branch),
-            ("Try it apart", Ide::try_branch),
-            ("Bring it in", Ide::combine_branch),
-            ("Work on it", Ide::switch_branch),
+            ("Compare", Ide::compare_branch),
+            ("Open in a worktree", Ide::try_branch),
+            ("Merge", Ide::merge_branch),
+            ("Switch", Ide::switch_branch),
         ];
         let rows = self.now.branches.iter().enumerate().map(|(ix, branch)| {
             let buttons = actions.into_iter().map(|(label, action)| {
@@ -425,7 +423,7 @@ impl Ide {
             let place = if branch.is_local {
                 ""
             } else {
-                " · from the team"
+                " · on origin only"
             };
             h_flex()
                 .w_full()
@@ -439,13 +437,13 @@ impl Ide {
                         .min_w_0()
                         .child(div().font_semibold().child(branch.name.clone()))
                         .child(ui::note(
-                            format!("Last changed {} by {}{place}", branch.date, branch.author),
+                            format!("Last commit {} by {}{place}", branch.date, branch.author),
                             cx,
                         )),
                 )
                 .map(|row| {
                     if branch.is_current {
-                        row.child(ui::note("You are here", cx))
+                        row.child(ui::note("Current branch", cx))
                     } else {
                         row.children(buttons)
                     }
@@ -458,8 +456,8 @@ impl Ide {
             .gap_3()
             .child(div().text_xl().font_semibold().child("Branches"))
             .child(ui::note(
-                "Each branch is a version of the pack that evolves on its own. “Try it apart” opens \
-                 a branch in another window, with its own instance: your work and your worlds are \
+                "“Merge” brings the commits of a branch into the current one. A worktree opens a \
+                 branch in another window, with its own instance: your work and your worlds are \
                  not touched.",
                 cx,
             ))
@@ -522,7 +520,7 @@ impl Ide {
                     .gap_2()
                     .child(ui::row_icon(IconName::TriangleAlert, cx.theme().warning))
                     .child(format!(
-                        "{author} shared changes to this file: get them before changing it."
+                        "{author} pushed changes to this file: pull before editing it."
                     ))
                     .into_any_element(),
             );

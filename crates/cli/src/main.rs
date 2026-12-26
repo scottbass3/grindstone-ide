@@ -102,15 +102,15 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
-    /// Save a version of the project
+    /// Commit every change of the project, new files included
     Save {
         message: String,
     },
-    /// Get the versions shared by the team
+    /// Pull the commits of the remote, then download the missing files
     Get,
-    /// Share the saved versions
+    /// Pull, then push the commits of the branch
     Share {
-        /// Address of the shared repository, the first time
+        /// Address of the remote, the first time
         #[arg(long)]
         address: Option<String>,
     },
@@ -122,7 +122,7 @@ enum Command {
         #[arg(long)]
         theirs: bool,
     },
-    /// List the saved versions
+    /// List the last commits
     History,
     /// Create or update the instance
     Push,
@@ -189,7 +189,7 @@ enum Command {
         #[arg(default_value = "")]
         text: String,
     },
-    /// Tell what changed since the last saved version, or between two versions
+    /// Tell what changed since the last commit, or between two commits
     Summary {
         #[arg(default_value = "HEAD")]
         before: String,
@@ -454,10 +454,10 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Command::Save { message } => Repository::new(&open()?.root).save(&message)?,
+        Command::Save { message } => Repository::new(&open()?.root).commit_all(&message)?,
         Command::Get => {
             let project = open()?;
-            report(&Repository::new(&project.root).get()?);
+            report(&Repository::new(&project.root).pull()?);
             fetch(&open()?, &store)?;
         }
         Command::Share { address } => {
@@ -468,7 +468,7 @@ fn main() -> Result<()> {
             let update = repository.share()?;
             report(&update);
             if !matches!(update, Update::Conflicts(_)) {
-                println!("Shared");
+                println!("Pushed");
             }
         }
         Command::Resolve { path, mine, .. } => {
@@ -635,7 +635,7 @@ fn main() -> Result<()> {
             fetch(&open()?, &store)?;
         }
         Command::Combine { name } => {
-            report(&Repository::new(&open()?.root).combine(&name)?);
+            report(&Repository::new(&open()?.root).merge_branch(&name)?);
         }
         Command::Try { branch } => {
             let folder = trial::open(&open()?, &branch)?;
@@ -898,7 +898,7 @@ fn settle(project: &Project, choices: &[String]) -> Result<()> {
     for conflict in left {
         println!("{} ({})", conflict.name, conflict.key);
         println!("  mine: you {}", conflict.mine);
-        println!("  theirs: the team {}", conflict.theirs);
+        println!("  theirs: they {}", conflict.theirs);
     }
     Ok(())
 }
@@ -1000,8 +1000,8 @@ fn fetch(project: &Project, store: &Store) -> Result<()> {
 
 fn report(update: &Update) {
     match update {
-        Update::Nothing => println!("Nothing new from the team"),
-        Update::Received(count) => println!("{count} versions received"),
+        Update::Nothing => println!("Already up to date"),
+        Update::Received(count) => println!("{count} commits pulled"),
         Update::Conflicts(paths) => {
             println!("Changed on both sides, choose with \"resolve\":");
             for path in paths {
@@ -1014,8 +1014,8 @@ fn report(update: &Update) {
 fn status(project: &Project) -> Result<()> {
     let repository = Repository::new(&project.root);
     let (to_share, to_get) = repository.distance()?;
-    println!("{to_share} versions to share, {to_get} to get");
-    println!("Not saved yet:");
+    println!("{to_share} commits to push, {to_get} to pull");
+    println!("Uncommitted changes:");
     for change in repository.changes()? {
         let status = match change.status {
             Status::Added => "added",

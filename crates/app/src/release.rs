@@ -500,7 +500,7 @@ impl Ide {
             return refuse("Solve the errors of the pack first", window, cx);
         }
         if !self.now.changes.is_empty() {
-            let text = "Save a version of the project first, to find this state again later";
+            let text = "Commit your changes first, to find this state again later";
             return refuse(text, window, cx);
         }
         let secret = if self.release.to_github {

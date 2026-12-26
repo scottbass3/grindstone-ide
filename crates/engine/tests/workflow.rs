@@ -393,7 +393,7 @@ fn changes_of_the_team_are_merged() {
         "# Speed\nspeed = 1\nsize = 3\n",
     );
     mods::set_disabled(&mut copy, "off", false).unwrap();
-    theirs.save("Bigger").unwrap();
+    theirs.commit_all("Bigger").unwrap();
     theirs.share().unwrap();
     write(
         &team.project.content(),
@@ -401,8 +401,8 @@ fn changes_of_the_team_are_merged() {
         "# Speed\nspeed = 4\nsize = 2\n",
     );
     mods::remove(&mut team.project, "addon").unwrap();
-    assert!(mine.get().is_err());
-    mine.save("Faster").unwrap();
+    assert!(mine.pull().is_err());
+    mine.commit_all("Faster").unwrap();
     assert_eq!(mine.share().unwrap(), Update::Received(1));
     let project = Project::open(&team.project.root).unwrap();
     assert_eq!(
@@ -416,13 +416,13 @@ fn changes_of_the_team_are_merged() {
     assert!(!project.manifest.mods["off"].disabled);
 
     // The same line of a script needs a choice.
-    assert_eq!(theirs.get().unwrap(), Update::Received(2));
+    assert_eq!(theirs.pull().unwrap(), Update::Received(2));
     let script = "content/kubejs/server_scripts/a.js";
     write(&copy.root, script, "// theirs\n");
-    theirs.save("Theirs").unwrap();
+    theirs.commit_all("Theirs").unwrap();
     theirs.share().unwrap();
     write(&team.project.root, script, "// mine\n");
-    mine.save("Mine").unwrap();
+    mine.commit_all("Mine").unwrap();
     assert_eq!(
         mine.share().unwrap(),
         Update::Conflicts(vec![script.into()])

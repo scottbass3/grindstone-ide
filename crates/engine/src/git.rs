@@ -18,8 +18,6 @@ use crate::{
     project::{LOCK, MANIFEST},
 };
 
-const MERGED: &str = "Combine my changes with the team's";
-
 #[derive(Clone)]
 pub struct Repository {
     root: PathBuf,
@@ -33,15 +31,33 @@ pub enum Status {
     Conflict,
 }
 
+/// How much of a change the next commit takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Staged {
+    #[default]
+    No,
+    /// The file changed again since.
+    Partly,
+    Yes,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     pub path: String,
     pub status: Status,
     pub tracked: bool,
+    pub staged: Staged,
+}
+
+impl Change {
+    /// Git does not follow it yet, or only since it was staged.
+    pub fn is_new(&self) -> bool {
+        self.status == Status::Added
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SavedVersion {
+pub struct Commit {
     pub id: String,
     pub author: String,
     pub date: String,
@@ -50,9 +66,9 @@ pub struct SavedVersion {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Update {
-    /// Nothing new on the shared repository.
+    /// Nothing new on the remote.
     Nothing,
-    /// Versions received.
+    /// Commits received.
     Received(usize),
     /// Files that both sides changed and that need a choice.
     Conflicts(Vec<String>),
@@ -62,7 +78,7 @@ pub enum Update {
 pub struct Branch {
     pub name: String,
     pub is_current: bool,
-    /// On this computer, and not only on the shared repository.
+    /// On this computer, and not only on the remote.
     pub is_local: bool,
     pub author: String,
     pub date: String,
@@ -88,6 +104,8 @@ fn command() -> Command {
         .stdin(Stdio::null())
         // Messages are read by this module.
         .env("LC_ALL", "C")
+        // Looking at the project must not write its index, which is watched.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0");
     command
 }
@@ -105,6 +123,9 @@ fn run(command: &mut Command, accepted: &[i32]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+const NO_REMOTE: &str = "This project has no remote yet";
+const BEHIND: &str = "The remote has commits that you do not have: pull them first";
+
 /// The usual failures, in words that do not require knowing git.
 fn explain(error: &str) -> String {
     let known = [
@@ -114,24 +135,23 @@ fn explain(error: &str) -> String {
         ),
         (
             "could not read Username",
-            "The shared repository asks for an account: sign in with your git tools, or use an SSH address",
+            "The remote asks for an account: sign in with your git tools, or use an SSH address",
         ),
         (
             "Permission denied (publickey",
-            "The shared repository refused your SSH key",
+            "The remote refused your SSH key",
         ),
         (
             "Could not resolve host",
-            "The shared repository cannot be reached: check your connection",
+            "The remote cannot be reached: check your connection",
         ),
         (
             "Repository not found",
-            "The shared repository was not found, or your account cannot see it",
+            "The remote was not found, or your account cannot see it",
         ),
-        (
-            "No configured push destination",
-            "This project has no shared repository yet",
-        ),
+        ("No configured push destination", NO_REMOTE),
+        ("(fetch first)", BEHIND),
+        ("(non-fast-forward)", BEHIND),
     ];
     known
         .iter()
@@ -139,7 +159,7 @@ fn explain(error: &str) -> String {
         .map_or_else(|| error.to_owned(), |(_, message)| (*message).to_owned())
 }
 
-/// Copies a shared project into a new folder.
+/// Clones a project into a new folder.
 pub fn clone(address: &str, folder: &Path) -> Result<Repository> {
     if fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_some()) {
         bail!("{} is not empty", folder.display());
@@ -192,7 +212,7 @@ pub fn compare(before: &Path, after: &Path) -> Result<String> {
 }
 
 impl Repository {
-    /// Git leaves the folder empty when the default branch of the shared repository
+    /// Git leaves the folder empty when the default branch of the remote
     /// has another name than the one that was sent there.
     fn check_out_only_branch(&self) -> Result<()> {
         if self
@@ -223,19 +243,19 @@ impl Repository {
         self.git_accepting(arguments, &[0])
     }
 
-    fn git_accepting<A: AsRef<OsStr>>(&self, arguments: &[A], codes: &[i32]) -> Result<Vec<u8>> {
+    fn command(&self) -> Command {
         let mut command = command();
         // Paths are given as they are, never as patterns.
         // The result of a variant is a folder inside the project, but not a part of it.
         if let Some(parent) = self.root.parent() {
             command.env("GIT_CEILING_DIRECTORIES", parent);
         }
+        command.arg("--literal-pathspecs").arg("-C").arg(&self.root);
         command
-            .arg("--literal-pathspecs")
-            .arg("-C")
-            .arg(&self.root)
-            .args(arguments);
-        run(&mut command, codes)
+    }
+
+    fn git_accepting<A: AsRef<OsStr>>(&self, arguments: &[A], codes: &[i32]) -> Result<Vec<u8>> {
+        run(self.command().args(arguments), codes)
     }
 
     fn line<A: AsRef<OsStr>>(&self, arguments: &[A]) -> Result<String> {
@@ -257,13 +277,62 @@ impl Repository {
     }
 
     pub fn changes(&self) -> Result<Vec<Change>> {
-        let arguments = ["status", "--porcelain=v1", "-z", "--untracked-files=all"];
-        Ok(parse_status(&String::from_utf8_lossy(
-            &self.git(&arguments)?,
-        )))
+        let output = self.git(&[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            // Both paths of a renamed file can be staged.
+            "--no-renames",
+        ])?;
+        Ok(parse_status(&String::from_utf8_lossy(&output)))
     }
 
-    /// Patch of one file since the last saved version.
+    /// Runs a command on many files, a few at a time for the system to accept them.
+    fn on_files(&self, arguments: &[&str], paths: &[String]) -> Result<()> {
+        // A mod is in both files: one without the other would break the pack.
+        let mut paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        for (one, other) in [(MANIFEST, LOCK), (LOCK, MANIFEST)] {
+            if paths.contains(&one) && !paths.contains(&other) {
+                paths.push(other);
+            }
+        }
+        for paths in paths.chunks(500) {
+            self.git(&[arguments, &["--"], paths].concat())?;
+        }
+        Ok(())
+    }
+
+    /// Puts files as they are now in the next commit, even deleted ones.
+    pub fn stage(&self, paths: &[String]) -> Result<()> {
+        self.on_files(&["add", "--all"], paths)
+    }
+
+    /// Takes files out of the next commit. The files themselves do not change.
+    pub fn unstage(&self, paths: &[String]) -> Result<()> {
+        self.on_files(&["reset", "--quiet"], paths)
+    }
+
+    /// What `commit` would record, to be compared like a version.
+    pub fn next(&self) -> Result<String> {
+        if self.changes()?.iter().any(|c| c.staged != Staged::No) {
+            return self.line(&["write-tree"]);
+        }
+        // Staging happens in a copy, for the real index to stay as it is.
+        let index = self.line(&["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+        let copy = format!("{index}-grindstone");
+        fs::copy(&index, &copy)?;
+        let run = |arguments: &[&str]| {
+            let mut command = self.command();
+            command.env("GIT_INDEX_FILE", &copy).args(arguments);
+            run(&mut command, &[0])
+        };
+        let tree = run(&["add", "--update"]).and_then(|_| run(&["write-tree"]));
+        let _ = fs::remove_file(&copy);
+        Ok(String::from_utf8_lossy(&tree?).trim().to_owned())
+    }
+
+    /// Patch of one file since the last commit.
     pub fn patch(&self, change: &Change) -> Result<String> {
         let mut arguments = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
         arguments.extend(["--src-prefix=a/", "--dst-prefix=b/"]);
@@ -282,24 +351,74 @@ impl Repository {
         self.git(&["show", &format!("{version}:{path}")]).ok()
     }
 
-    /// Saves every change as a new version.
-    pub fn save(&self, message: &str) -> Result<()> {
+    fn check_commit(&self, message: &str) -> Result<Vec<Change>> {
         if message.trim().is_empty() {
-            bail!("Describe this version in a few words first");
+            bail!("Write a commit message first");
         }
         let changes = self.changes()?;
         if let Some(conflict) = changes.iter().find(|c| c.status == Status::Conflict) {
             bail!("Resolve the conflict in {} first", conflict.path);
         }
-        if changes.is_empty() && !self.is_merging() {
-            bail!("There is nothing new to save");
+        Ok(changes)
+    }
+
+    /// Commits what is staged, or every tracked file when nothing is.
+    pub fn commit(&self, message: &str) -> Result<()> {
+        let changes = self.check_commit(message)?;
+        let mut arguments = vec!["commit", "--quiet", "-m", message.trim()];
+        if changes.iter().all(|change| change.staged == Staged::No) {
+            if !changes.iter().any(|change| change.tracked) {
+                bail!("No changes to commit: stage the new files first");
+            }
+            arguments.push("--all");
+        }
+        self.git(&arguments)?;
+        Ok(())
+    }
+
+    /// Commits every change, new files included.
+    pub fn commit_all(&self, message: &str) -> Result<()> {
+        if self.check_commit(message)?.is_empty() && !self.is_merging() {
+            bail!("No changes to commit");
         }
         self.git(&["add", "--all"])?;
         self.git(&["commit", "--quiet", "-m", message.trim()])?;
         Ok(())
     }
 
-    /// Puts files back as they were in the last saved version.
+    /// Why the last commit has to stay, if it does.
+    fn keeps_last(&self) -> Result<Option<&'static str>> {
+        if self.is_merging() {
+            return Ok(Some("Finish the current merge first"));
+        }
+        let line = self.line(&["rev-list", "--parents", "--max-count=1", "HEAD"])?;
+        match line.split(' ').count() {
+            1 => return Ok(Some("The first commit cannot be undone")),
+            2 => {}
+            _ => return Ok(Some("A merge cannot be undone here")),
+        }
+        if !self.line(&["tag", "--points-at", "HEAD"])?.is_empty() {
+            return Ok(Some("This commit is a published version"));
+        }
+        let remote = ["branch", "--remotes", "--contains", "HEAD"];
+        Ok((!self.line(&remote)?.is_empty()).then_some("This commit was already pushed"))
+    }
+
+    pub fn can_uncommit(&self) -> bool {
+        matches!(self.keeps_last(), Ok(None))
+    }
+
+    /// Undoes the last commit. Its changes stay, staged. Returns its message.
+    pub fn uncommit(&self) -> Result<String> {
+        if let Some(reason) = self.keeps_last()? {
+            bail!("{reason}");
+        }
+        let message = self.line(&["log", "--max-count=1", "--format=%B"])?;
+        self.git(&["reset", "--quiet", "--soft", "HEAD^"])?;
+        Ok(message)
+    }
+
+    /// Puts files back as they were in the last commit.
     pub fn restore(&self, change: &Change) -> Result<()> {
         if change.status == Status::Conflict {
             bail!("Resolve the conflict in {} first", change.path);
@@ -320,7 +439,7 @@ impl Repository {
         Ok(())
     }
 
-    pub fn history(&self, count: usize) -> Result<Vec<SavedVersion>> {
+    pub fn history(&self, count: usize) -> Result<Vec<Commit>> {
         let count = format!("-{count}");
         let output = self.git(&[
             "log",
@@ -333,7 +452,7 @@ impl Repository {
             .split('\0')
             .filter_map(|line| {
                 let mut fields = line.split('\x1f').map(str::to_owned);
-                Some(SavedVersion {
+                Some(Commit {
                     id: fields.next()?,
                     author: fields.next()?,
                     date: fields.next()?,
@@ -363,7 +482,7 @@ impl Repository {
         Ok(true)
     }
 
-    /// Saved versions that changed a file, the last one first.
+    /// Commits that changed a file, the last one first.
     pub fn versions_of(&self, path: &str) -> Vec<String> {
         let found = self.line(&["log", "--first-parent", "--format=%H", "--", path]);
         found
@@ -403,7 +522,12 @@ impl Repository {
         Ok(exists.then_some(name))
     }
 
-    /// Versions to share, and versions to get according to the last contact.
+    /// Whether the current branch is on the remote, according to the last contact.
+    pub fn is_published(&self) -> bool {
+        matches!(self.upstream(), Ok(Some(_)))
+    }
+
+    /// Commits to push, and commits to pull according to the last contact.
     pub fn distance(&self) -> Result<(usize, usize)> {
         let count = |range: &str| -> Result<usize> {
             Ok(self.line(&["rev-list", "--count", range])?.parse()?)
@@ -422,26 +546,25 @@ impl Repository {
             .is_ok()
     }
 
-    /// Receives the versions of the team and merges them.
-    pub fn get(&self) -> Result<Update> {
+    /// Receives the commits of the remote and merges them.
+    pub fn pull(&self) -> Result<Update> {
         if self.remote().is_none() {
-            bail!("This project has no shared repository yet");
+            bail!("{NO_REMOTE}");
         }
-        if self.is_merging() {
-            bail!("Finish the current merge first");
-        }
-        if !self.changes()?.is_empty() {
-            bail!("Save a version of your changes before getting those of the team");
-        }
+        self.need_clean("pulling")?;
         self.fetch()?;
         let Some(upstream) = self.upstream()? else {
             return Ok(Update::Nothing);
         };
-        self.merge(&upstream, MERGED)
+        let message = format!("Merge remote-tracking branch '{upstream}'");
+        self.merge(&upstream, &message)
     }
 
-    /// Contacts the shared repository. Nothing changes in the project.
+    /// Contacts the remote. Nothing changes in the project.
     pub fn fetch(&self) -> Result<()> {
+        if self.remote().is_none() {
+            bail!("{NO_REMOTE}");
+        }
         self.git(&["fetch", "--quiet", "--prune", "origin"])?;
         Ok(())
     }
@@ -469,18 +592,18 @@ impl Repository {
 
     /// Version just before another one, to be compared with it.
     pub fn before(&self, version: &str) -> String {
-        /// Known by git without having been saved.
+        /// The empty tree, which git always knows.
         const NOTHING: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
         self.line(&["rev-parse", "--verify", "--quiet", &format!("{version}^")])
             .unwrap_or_else(|_| NOTHING.to_owned())
     }
 
-    /// Identifier of the last saved version.
+    /// Identifier of the last commit.
     pub fn head(&self) -> Result<String> {
         self.line(&["rev-parse", "HEAD"])
     }
 
-    /// Files that the team changed since the last version in common, with their author.
+    /// Files changed by the commits to pull, with their author.
     pub fn incoming(&self) -> Result<BTreeMap<String, String>> {
         let Some(upstream) = self.upstream()? else {
             return Ok(BTreeMap::new());
@@ -547,7 +670,7 @@ impl Repository {
         Ok(branches)
     }
 
-    /// The most recent of the local branch and the shared one.
+    /// The most recent of the local branch and the remote one.
     pub fn tip(&self, branch: &str) -> Result<String> {
         let (local, shared) = (
             format!("refs/heads/{branch}"),
@@ -568,7 +691,7 @@ impl Repository {
         })
     }
 
-    /// Starts a branch from the current version. Unsaved changes follow.
+    /// Starts a branch from the current commit. Uncommitted changes follow.
     pub fn create_branch(&self, name: &str) -> Result<String> {
         let name = pack::slug(name);
         if name.is_empty() {
@@ -581,23 +704,23 @@ impl Repository {
         Ok(name)
     }
 
-    fn need_saved(&self, action: &str) -> Result<()> {
+    fn need_clean(&self, action: &str) -> Result<()> {
         if self.is_merging() {
             bail!("Finish the current merge first");
         }
         if !self.changes()?.is_empty() {
-            bail!("Save a version of your changes before {action}");
+            bail!("Commit your changes before {action}");
         }
         Ok(())
     }
 
     pub fn switch(&self, branch: &str) -> Result<()> {
-        self.need_saved("changing branch")?;
+        self.need_clean("switching branches")?;
         self.tip(branch)?;
         self.git(&["checkout", "--quiet", branch])
             .map_err(|error| {
                 if error.to_string().contains("already") {
-                    anyhow::anyhow!("The branch {branch} is open in its own folder, to be tried")
+                    anyhow::anyhow!("The branch {branch} is open in a worktree")
                 } else {
                     error
                 }
@@ -605,11 +728,11 @@ impl Repository {
         Ok(())
     }
 
-    /// Brings the versions of another branch into the current one.
-    pub fn combine(&self, branch: &str) -> Result<Update> {
-        self.need_saved("combining branches")?;
+    /// Merges another branch into the current one.
+    pub fn merge_branch(&self, branch: &str) -> Result<Update> {
+        self.need_clean("merging a branch")?;
         let tip = self.tip(branch)?;
-        self.merge(&tip, &format!("Bring in the branch {branch}"))
+        self.merge(&tip, &format!("Merge branch '{branch}'"))
     }
 
     /// Opens a branch in a folder of its own, next to the current work.
@@ -635,7 +758,7 @@ impl Repository {
     pub fn close_aside(&self, folder: &Path) -> Result<()> {
         let other = Self::new(folder);
         if !other.changes()?.is_empty() {
-            bail!("This copy has changes that were not saved");
+            bail!("This worktree has uncommitted changes");
         }
         // The state of the IDE is ignored by git, which would refuse to delete it.
         self.git(&["worktree", "remove", "--force", &folder.to_string_lossy()])?;
@@ -673,6 +796,7 @@ impl Repository {
                     _ => Status::Modified,
                 },
                 tracked: true,
+                staged: Staged::No,
             });
         }
         if after.is_none() {
@@ -835,20 +959,37 @@ impl Repository {
         Ok(())
     }
 
-    /// Goes back to the last version saved before getting those of the team.
-    pub fn cancel_merge(&self) -> Result<()> {
+    /// Goes back to the commit before the merge.
+    pub fn abort_merge(&self) -> Result<()> {
         self.git(&["merge", "--abort"])?;
         Ok(())
     }
 
-    /// Sends the saved versions. Those of the team are received first.
-    pub fn share(&self) -> Result<Update> {
-        let update = self.get()?;
-        if matches!(update, Update::Conflicts(_)) {
-            return Ok(update);
+    /// Sends the commits of the current branch, which is created on the remote if needed.
+    pub fn push(&self) -> Result<()> {
+        if self.remote().is_none() {
+            bail!("{NO_REMOTE}");
+        }
+        if self.is_merging() {
+            bail!("Finish the current merge first");
         }
         let branch = self.branch()?;
-        self.git(&["push", "--quiet", "--set-upstream", "origin", &branch])?;
+        self.git(&["push", "--quiet", "--set-upstream", "origin", &branch])
+            .inspect_err(|error| {
+                // For what has to be pulled to be known.
+                if error.to_string() == BEHIND {
+                    let _ = self.fetch();
+                }
+            })?;
+        Ok(())
+    }
+
+    /// Pulls, then pushes unless there is something to choose.
+    pub fn share(&self) -> Result<Update> {
+        let update = self.pull()?;
+        if !matches!(update, Update::Conflicts(_)) {
+            self.push()?;
+        }
         Ok(update)
     }
 }
@@ -1048,6 +1189,11 @@ fn parse_status(output: &str) -> Vec<Change> {
             path: path.to_owned(),
             status,
             tracked: code != "??",
+            staged: match (status, code.as_bytes()) {
+                (Status::Conflict, _) | (_, [b' ' | b'?', _]) => Staged::No,
+                (_, [_, b' ']) => Staged::Yes,
+                _ => Staged::Partly,
+            },
         });
     }
     changes.sort_by_key(|change| (change.status != Status::Conflict, change.path.clone()));
@@ -1060,19 +1206,21 @@ mod tests {
 
     #[test]
     fn parses_conflicts_renames_and_spaces() {
-        let parsed = parse_status("UU b.js\0 M a b.toml\0R  new.js\0old.js\0?? é.json\0 D x.cfg\0");
+        let parsed =
+            parse_status("UU b.js\0 M a b.toml\0R  new.js\0old.js\0?? é.json\0 D x.cfg\0MM z.js\0");
         let summary: Vec<_> = parsed
             .iter()
-            .map(|c| (c.path.as_str(), c.status, c.tracked))
+            .map(|c| (c.path.as_str(), c.status, c.tracked, c.staged))
             .collect();
         assert_eq!(
             summary,
             [
-                ("b.js", Status::Conflict, true),
-                ("a b.toml", Status::Modified, true),
-                ("new.js", Status::Modified, true),
-                ("x.cfg", Status::Deleted, true),
-                ("é.json", Status::Added, false),
+                ("b.js", Status::Conflict, true, Staged::No),
+                ("a b.toml", Status::Modified, true, Staged::No),
+                ("new.js", Status::Modified, true, Staged::Yes),
+                ("x.cfg", Status::Deleted, true, Staged::No),
+                ("z.js", Status::Modified, true, Staged::Partly),
+                ("é.json", Status::Added, false, Staged::No),
             ]
         );
     }

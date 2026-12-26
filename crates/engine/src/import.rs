@@ -823,7 +823,7 @@ fn free_key(lock: &Lock, base: &str) -> String {
         .unwrap()
 }
 
-/// Creates the project, with its first saved version.
+/// Creates the project, with its first commit.
 pub fn create(
     survey: &Survey,
     root: &Path,
@@ -934,10 +934,10 @@ pub fn create(
         }
     }
 
-    progress(0, 0, "Saving the first version");
+    progress(0, 0, "Creating the first commit");
     let repository = Repository::new(&project.root);
     repository.init()?;
-    repository.save(&format!(
+    repository.commit_all(&format!(
         "Import {} from {}",
         project.manifest.name,
         source.kind.label()

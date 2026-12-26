@@ -51,7 +51,7 @@ pub fn close(project: &Project, launcher: Option<&Launcher>) -> Result<()> {
     }
     let repository = Repository::new(&project.root);
     if !repository.changes()?.is_empty() {
-        bail!("Save a version of the changes of this copy first");
+        bail!("Commit the changes of this worktree first");
     }
     let instance = launcher.and_then(|launcher| Instance::find(project, launcher));
     if let Some(instance) = &instance {

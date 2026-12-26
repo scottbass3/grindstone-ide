@@ -301,7 +301,7 @@ impl Pack {
         pack.write("kubejs/config/web_server.json", "{\"auth\": \"secret\"}\n");
         let repository = Repository::new(&root);
         repository.init().unwrap();
-        repository.save("Start").unwrap();
+        repository.commit_all("Start").unwrap();
         pack
     }
 
@@ -868,7 +868,7 @@ fn a_changelog_starts_from_the_previous_version() {
     let repository = Repository::new(&pack.project.root);
     assert_eq!(changelog::since(&pack.project, &repository), None);
     pack.write("config/other.txt", "still 1.0\n");
-    repository.save("Late change of 1.0").unwrap();
+    repository.commit_all("Late change of 1.0").unwrap();
     let published = repository.head().unwrap();
     pack.project.manifest.version = "1.1".into();
     pack.project.save().unwrap();
@@ -876,10 +876,10 @@ fn a_changelog_starts_from_the_previous_version() {
         changelog::since(&pack.project, &repository).unwrap(),
         "HEAD"
     );
-    repository.save("Start 1.1").unwrap();
+    repository.commit_all("Start 1.1").unwrap();
     pack.add("extra", &jar("extra", "MIT", None, None));
     pack.write("config/base.toml", "speed = 9\nsize = 2\n");
-    repository.save("More").unwrap();
+    repository.commit_all("More").unwrap();
     let since = changelog::since(&pack.project, &repository).unwrap();
     assert_eq!(repository.tip(&since).unwrap_or(since.clone()), published);
 
