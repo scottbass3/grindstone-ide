@@ -58,7 +58,7 @@ enum Command {
     Instances,
     /// Create a project from an instance or an archive, which is only read
     Import(Import),
-    /// Copy a shared project and get its files
+    /// Clone the repository of a project, then download its mods
     Clone {
         address: String,
         folder: PathBuf,
@@ -67,8 +67,8 @@ enum Command {
     Status,
     /// List the problems of the pack
     Problems,
-    /// Download the files that are missing on this computer
-    Fetch,
+    /// Download the mods and packs that are missing on this computer
+    Download,
     /// Take missing files from a file or a folder
     Provide {
         path: PathBuf,
@@ -103,39 +103,31 @@ enum Command {
         all: bool,
     },
     /// Commit every change of the project, new files included
-    Save {
+    Commit {
         message: String,
     },
     /// Pull the commits of the remote, then download the missing files
-    Get,
-    /// Pull, then push the commits of the branch
-    Share {
+    Pull,
+    /// Push the commits of the branch
+    Push {
         /// Address of the remote, the first time
         #[arg(long)]
         address: Option<String>,
     },
-    /// Settle a conflict by keeping one side
+    /// Resolve a conflict by keeping one side
     Resolve {
         path: String,
         #[arg(long, conflicts_with = "theirs", required_unless_present = "theirs")]
-        mine: bool,
+        ours: bool,
         #[arg(long)]
         theirs: bool,
     },
     /// List the last commits
-    History,
-    /// Create or update the instance
-    Push,
-    /// Bring changes of the instance into the project
-    Pull {
-        paths: Vec<String>,
-        /// Every change to a file that the project already has
-        #[arg(long)]
-        all: bool,
-    },
-    /// Give up changes of the instance
-    Discard {
-        paths: Vec<String>,
+    Log,
+    /// Exchange files with the instance, where the game runs
+    Instance {
+        #[command(subcommand)]
+        action: Exchange,
     },
     /// Update the instance, start the game and follow it
     Launch(Launch),
@@ -205,17 +197,16 @@ enum Command {
     Switch {
         name: String,
     },
-    /// Bring another branch into the current one
-    Combine {
+    /// Merge another branch into the current one
+    Merge {
         name: String,
     },
-    /// Open a branch in a folder of its own, to try it
-    Try {
-        branch: String,
+    /// Try a branch in a folder of its own
+    Worktree {
+        #[command(subcommand)]
+        action: Worktree,
     },
-    /// Delete a copy made by "try", with its instance
-    EndTry,
-    /// Settle conflicts in the list of mods: "key=mine" or "key=theirs"
+    /// Resolve conflicts in the list of mods: "key=ours" or "key=theirs"
     Settle {
         choices: Vec<String>,
     },
@@ -227,6 +218,29 @@ enum Command {
     Extend(extend::Command),
     /// Save the CurseForge key read from the standard input in the system keychain
     CurseforgeKey,
+}
+
+#[derive(Subcommand)]
+enum Exchange {
+    /// Create or update the instance
+    Push,
+    /// Bring changes of the instance into the project
+    Pull {
+        paths: Vec<String>,
+        /// Every change to a file that the project already has
+        #[arg(long)]
+        all: bool,
+    },
+    /// Give up changes of the instance
+    Discard { paths: Vec<String> },
+}
+
+#[derive(Subcommand)]
+enum Worktree {
+    /// Open a branch in a new worktree
+    Add { branch: String },
+    /// Delete the worktree of this project, with its instance
+    Remove,
 }
 
 #[derive(Subcommand)]
@@ -337,8 +351,9 @@ fn game_files() -> Option<PathBuf> {
 
 fn instance(project: &Project) -> Result<(Launcher, Instance)> {
     let launcher = Launcher::open()?;
-    let instance = Instance::find(project, &launcher)
-        .context("This project has no instance on this computer yet: use \"push\" or \"launch\"")?;
+    let instance = Instance::find(project, &launcher).context(
+        "This project has no instance on this computer yet: use \"instance push\" or \"launch\"",
+    )?;
     Ok((launcher, instance))
 }
 
@@ -376,7 +391,7 @@ fn main() -> Result<()> {
         Command::Import(options) => import_instance(options, &store)?,
         Command::Clone { address, folder } => {
             git::clone(&address, &folder)?;
-            fetch(&Project::open(&folder)?, &store)?;
+            download(&Project::open(&folder)?, &store)?;
         }
         Command::Status => status(&open()?)?,
         Command::Problems => {
@@ -400,7 +415,7 @@ fn main() -> Result<()> {
             }
             println!("{} problems", found.len());
         }
-        Command::Fetch => fetch(&open()?, &store)?,
+        Command::Download => download(&open()?, &store)?,
         Command::Provide { path } => {
             let project = open()?;
             for key in mods::provide(&project, &store, &path)? {
@@ -454,60 +469,59 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Command::Save { message } => Repository::new(&open()?.root).commit_all(&message)?,
-        Command::Get => {
+        Command::Commit { message } => Repository::new(&open()?.root).commit_all(&message)?,
+        Command::Pull => {
             let project = open()?;
             report(&Repository::new(&project.root).pull()?);
-            fetch(&open()?, &store)?;
+            download(&open()?, &store)?;
         }
-        Command::Share { address } => {
+        Command::Push { address } => {
             let repository = Repository::new(&open()?.root);
             if let Some(address) = address {
                 repository.set_remote(&address)?;
             }
-            let update = repository.share()?;
-            report(&update);
-            if !matches!(update, Update::Conflicts(_)) {
-                println!("Pushed");
-            }
+            repository.push()?;
+            println!("Pushed");
         }
-        Command::Resolve { path, mine, .. } => {
+        Command::Resolve { path, ours, .. } => {
             let repository = Repository::new(&open()?.root);
-            repository.choose(&path, mine)?;
+            repository.choose(&path, ours)?;
             if repository.conflicts()?.is_empty() {
                 repository.finish_merge()?;
-                println!("Every conflict is settled");
+                println!("Every conflict is resolved");
             }
         }
-        Command::History => {
-            for version in Repository::new(&open()?.root).history(20)? {
-                println!("{} {} {}", version.date, version.author, version.message);
+        Command::Log => {
+            for commit in Repository::new(&open()?.root).history(20)? {
+                println!("{} {} {}", commit.date, commit.author, commit.message);
             }
         }
-        Command::Push => {
-            let (instance, _) = push(&mut open()?, &store)?;
-            println!("{}", instance.folder.display());
-        }
-        Command::Pull { mut paths, all } => {
-            let project = open()?;
-            let (_, instance) = instance(&project)?;
-            let game = instance.game();
-            let sync = Sync::new(&project, &game);
-            if all {
-                let changed = sync
-                    .differences()?
-                    .into_iter()
-                    .filter(|d| d.side == Side::Instance);
-                paths.extend(changed.map(|difference| difference.path));
+        Command::Instance { action } => match action {
+            Exchange::Push => {
+                let (instance, _) = push(&mut open()?, &store)?;
+                println!("{}", instance.folder.display());
             }
-            sync.pull(&paths)?;
-            println!("{} files brought into the project", paths.len());
-        }
-        Command::Discard { paths } => {
-            let project = open()?;
-            let (_, instance) = instance(&project)?;
-            Sync::new(&project, &instance.game()).discard(&paths)?;
-        }
+            Exchange::Pull { mut paths, all } => {
+                let project = open()?;
+                let (_, instance) = instance(&project)?;
+                let game = instance.game();
+                let sync = Sync::new(&project, &game);
+                if all {
+                    let changed = sync
+                        .differences()?
+                        .into_iter()
+                        .filter(|d| d.side == Side::Instance);
+                    paths.extend(changed.map(|difference| difference.path));
+                }
+                sync.pull(&paths)?;
+                println!("{} files brought into the project", paths.len());
+            }
+            Exchange::Discard { paths } => {
+                let project = open()?;
+                let (_, instance) = instance(&project)?;
+                Sync::new(&project, &instance.game()).discard(&paths)?;
+            }
+        },
         Command::Launch(options) => {
             let mut project = open()?;
             let level = Level::parse(&options.level).context("unknown level")?;
@@ -623,7 +637,11 @@ fn main() -> Result<()> {
                     branch.name,
                     branch.date,
                     branch.author,
-                    if branch.is_local { "" } else { " (shared)" }
+                    if branch.is_local {
+                        ""
+                    } else {
+                        " (on origin only)"
+                    }
                 );
             }
         }
@@ -632,17 +650,21 @@ fn main() -> Result<()> {
         }
         Command::Switch { name } => {
             Repository::new(&open()?.root).switch(&name)?;
-            fetch(&open()?, &store)?;
+            download(&open()?, &store)?;
         }
-        Command::Combine { name } => {
+        Command::Merge { name } => {
             report(&Repository::new(&open()?.root).merge_branch(&name)?);
         }
-        Command::Try { branch } => {
+        Command::Worktree {
+            action: Worktree::Add { branch },
+        } => {
             let folder = trial::open(&open()?, &branch)?;
             println!("{}", folder.display());
-            fetch(&Project::open(&folder)?, &store)?;
+            download(&Project::open(&folder)?, &store)?;
         }
-        Command::EndTry => trial::close(&open()?, Launcher::open().ok().as_ref())?,
+        Command::Worktree {
+            action: Worktree::Remove,
+        } => trial::close(&open()?, Launcher::open().ok().as_ref())?,
         Command::Settle { choices } => settle(&open()?, &choices)?,
         Command::Stop => run::stop(&instance(&open()?)?.1.folder)?,
         Command::Types => {
@@ -882,9 +904,9 @@ fn settle(project: &Project, choices: &[String]) -> Result<()> {
     let choices = choices
         .iter()
         .map(|choice| match choice.rsplit_once('=') {
-            Some((key, "mine")) => Ok((key.to_owned(), true)),
+            Some((key, "ours")) => Ok((key.to_owned(), true)),
             Some((key, "theirs")) => Ok((key.to_owned(), false)),
-            _ => bail!("{choice} should end with =mine or =theirs"),
+            _ => bail!("{choice} should end with =ours or =theirs"),
         })
         .collect::<Result<_>>()?;
     let left = repository.pack_conflicts(&choices)?;
@@ -892,12 +914,12 @@ fn settle(project: &Project, choices: &[String]) -> Result<()> {
         repository.settle_pack(&choices)?;
         if repository.conflicts()?.is_empty() {
             repository.finish_merge()?;
-            println!("Every conflict is settled");
+            println!("Every conflict is resolved");
         }
     }
     for conflict in left {
         println!("{} ({})", conflict.name, conflict.key);
-        println!("  mine: you {}", conflict.mine);
+        println!("  ours: you {}", conflict.mine);
         println!("  theirs: they {}", conflict.theirs);
     }
     Ok(())
@@ -980,7 +1002,7 @@ fn import_instance(options: Import, store: &Store) -> Result<()> {
     Ok(())
 }
 
-fn fetch(project: &Project, store: &Store) -> Result<()> {
+fn download(project: &Project, store: &Store) -> Result<()> {
     let wanted = project.missing(store).len();
     let missing = mods::fetch(project, store, &progress)?;
     if wanted > 0 {
@@ -1001,9 +1023,11 @@ fn fetch(project: &Project, store: &Store) -> Result<()> {
 fn report(update: &Update) {
     match update {
         Update::Nothing => println!("Already up to date"),
-        Update::Received(count) => println!("{count} commits pulled"),
+        Update::Received(count) => println!("{count} new commits"),
         Update::Conflicts(paths) => {
-            println!("Changed on both sides, choose with \"resolve\":");
+            println!(
+                "Merge conflicts, choose with \"resolve\", or \"settle\" for the list of mods:"
+            );
             for path in paths {
                 println!("  {path}");
             }
@@ -1056,7 +1080,7 @@ fn push(project: &mut Project, store: &Store) -> Result<(Instance, run::Pushed)>
     let missing = mods::fetch(project, store, &progress)?;
     if !missing.is_empty() {
         bail!(
-            "{} files are missing: use \"fetch\" for details",
+            "{} files are missing: use \"download\" for details",
             missing.len()
         );
     }

@@ -21,6 +21,15 @@ use grindstone_engine::{
 };
 use tempfile::TempDir;
 
+/// Pulls, then pushes unless there is something to choose.
+fn share(repository: &Repository) -> Update {
+    let update = repository.pull().unwrap();
+    if !matches!(update, Update::Conflicts(_)) {
+        repository.push().unwrap();
+    }
+    update
+}
+
 /// Settings of the whole process, shared by the tests running in parallel.
 static HOME: LazyLock<TempDir> = LazyLock::new(|| {
     let home = tempfile::tempdir().unwrap();
@@ -103,7 +112,7 @@ impl Team {
         repository.init().unwrap();
         repository.commit_all("Start").unwrap();
         repository.set_remote(&shared.to_string_lossy()).unwrap();
-        repository.share().unwrap();
+        share(&repository);
         git::clone(&shared.to_string_lossy(), &team.path("bob")).unwrap();
         let bob = Project::open(&team.path("bob")).unwrap();
         (team, ann, bob)
@@ -144,7 +153,7 @@ fn a_mod_changed_on_both_sides_is_one_choice() {
     let (_team, mut ann, mut bob) = Team::new();
     update(&mut ann, "alpha", "alpha-2");
     mods::set_note(&mut ann, "gamma", "Keep this version").unwrap();
-    save(&ann, "Update alpha").share().unwrap();
+    share(&save(&ann, "Update alpha"));
 
     mods::remove(&mut bob, "alpha").unwrap();
     update(&mut bob, "beta", "beta-2");
@@ -188,7 +197,7 @@ fn keeping_mine_removes_the_mod_from_both_files() {
     update(&mut ann, "alpha", "alpha-2");
     ann.manifest.memory = 5000;
     ann.save().unwrap();
-    save(&ann, "Update alpha").share().unwrap();
+    share(&save(&ann, "Update alpha"));
     mods::remove(&mut bob, "alpha").unwrap();
     bob.manifest.memory = 6000;
     bob.save().unwrap();
@@ -213,7 +222,7 @@ fn keeping_mine_removes_the_mod_from_both_files() {
 fn the_team_is_seen_before_getting_its_changes() {
     let (_team, ann, bob) = Team::new();
     write(&ann, "config/a.toml", "speed = 5\nsize = 2\n");
-    save(&ann, "Faster").share().unwrap();
+    share(&save(&ann, "Faster"));
     let repository = Repository::new(&bob.root);
     repository.fetch().unwrap();
     assert_eq!(repository.distance().unwrap(), (0, 1));
@@ -274,7 +283,7 @@ fn a_branch_is_tried_next_to_the_current_work() {
     );
     assert!(repository.create_branch("new quests").is_err());
     write(&ann, "config/quests.json", "{}");
-    save(&ann, "Quests").share().unwrap();
+    share(&save(&ann, "Quests"));
 
     write(&bob, "config/unsaved.toml", "x = 1\n");
     let repository = Repository::new(&bob.root);
@@ -306,7 +315,7 @@ fn a_branch_is_tried_next_to_the_current_work() {
     // What is corrected in the copy goes to the branch.
     write(&copy, "config/quests.json", "{\"a\": 1}");
     assert!(trial::close(&copy, None).is_err(), "unsaved changes");
-    save(&copy, "Fix the quests").share().unwrap();
+    share(&save(&copy, "Fix the quests"));
     trial::close(&copy, None).unwrap();
     assert!(!folder.exists());
 

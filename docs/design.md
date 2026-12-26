@@ -365,7 +365,7 @@ Git provides the exchange; the IDE adapts it to modpacks. **No server of our own
 - **The Changes view follows the git panel of Zed**: tracked and untracked files with a box to stage them, the commit message below, and one button that offers the next useful contact with the remote (fetch, pull, push or publish the branch). When nothing is staged, tracked files are committed.
 - `pack.toml` and `pack.lock` are always staged together, because a mod is in both.
 - The last commit can be undone until it is pushed.
-- What the game changed stays in its own section, with its own words: it is not git's.
+- What the game changed stays in its own section, with its own words: it is not git's. On the command line, `push` and `pull` are git's, and `instance push` and `instance pull` are the exchanges with the game.
 - **Readable summary** of changes, reused for commits, reviews and the changelog:
 
   > Create updated, 2 mods added, 3 recipes changed, 1 config changed

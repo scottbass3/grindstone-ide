@@ -22,6 +22,15 @@ use grindstone_engine::{
 };
 use tempfile::TempDir;
 
+/// Pulls, then pushes unless there is something to choose.
+fn share(repository: &Repository) -> Update {
+    let update = repository.pull().unwrap();
+    if !matches!(update, Update::Conflicts(_)) {
+        repository.push().unwrap();
+    }
+    update
+}
+
 /// Settings of the whole process, shared by the tests running in parallel.
 static HOME: LazyLock<TempDir> = LazyLock::new(|| {
     let home = tempfile::tempdir().unwrap();
@@ -149,7 +158,7 @@ impl Team {
         repository.set_remote(shared.to_str().unwrap()).unwrap();
         let folder = self.folder.path().join("teammate");
         assert!(git::clone(shared.to_str().unwrap(), &folder).is_err());
-        assert_eq!(repository.share().unwrap(), Update::Nothing);
+        assert_eq!(share(&repository), Update::Nothing);
         git::clone(shared.to_str().unwrap(), &folder).unwrap();
         Project::open(&folder).unwrap()
     }
@@ -394,7 +403,7 @@ fn changes_of_the_team_are_merged() {
     );
     mods::set_disabled(&mut copy, "off", false).unwrap();
     theirs.commit_all("Bigger").unwrap();
-    theirs.share().unwrap();
+    share(&theirs);
     write(
         &team.project.content(),
         "config/base.toml",
@@ -403,7 +412,7 @@ fn changes_of_the_team_are_merged() {
     mods::remove(&mut team.project, "addon").unwrap();
     assert!(mine.pull().is_err());
     mine.commit_all("Faster").unwrap();
-    assert_eq!(mine.share().unwrap(), Update::Received(1));
+    assert_eq!(share(&mine), Update::Received(1));
     let project = Project::open(&team.project.root).unwrap();
     assert_eq!(
         read(&project.content(), "config/base.toml"),
@@ -420,20 +429,17 @@ fn changes_of_the_team_are_merged() {
     let script = "content/kubejs/server_scripts/a.js";
     write(&copy.root, script, "// theirs\n");
     theirs.commit_all("Theirs").unwrap();
-    theirs.share().unwrap();
+    share(&theirs);
     write(&team.project.root, script, "// mine\n");
     mine.commit_all("Mine").unwrap();
-    assert_eq!(
-        mine.share().unwrap(),
-        Update::Conflicts(vec![script.into()])
-    );
+    assert_eq!(share(&mine), Update::Conflicts(vec![script.into()]));
     assert!(mine.finish_merge().is_err());
     mine.choose(script, false).unwrap();
     assert!(mine.choose("pack.toml", true).is_err());
     assert!(mine.choose(script, true).is_err());
     mine.finish_merge().unwrap();
     assert_eq!(read(&team.project.root, script), "// theirs\n");
-    mine.share().unwrap();
+    share(&mine);
     assert_eq!(mine.distance().unwrap(), (0, 0));
 }
 

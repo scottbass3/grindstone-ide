@@ -987,15 +987,6 @@ impl Repository {
             })?;
         Ok(())
     }
-
-    /// Pulls, then pushes unless there is something to choose.
-    pub fn share(&self) -> Result<Update> {
-        let update = self.pull()?;
-        if !matches!(update, Update::Conflicts(_)) {
-            self.push()?;
-        }
-        Ok(update)
-    }
 }
 
 struct MergedPack {

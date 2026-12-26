@@ -42,7 +42,7 @@ jobs:
       # Files that are only on CurseForge need the personal key of someone, which must
       # not be shared here. They stay missing, and the steps that need them are skipped.
       - name: Get the files of the pack
-        run: grindstone fetch || true
+        run: grindstone download || true
 
       - name: Check the pack
         run: grindstone check --ci
