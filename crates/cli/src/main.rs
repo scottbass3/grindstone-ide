@@ -17,7 +17,7 @@ use grindstone_engine::{
     bisect::{self, Next, Search, Symptom, Verdict},
     crash, curseforge,
     defaults::{self, Origin, Reference},
-    git::{self, Repository, Status, Update},
+    git::{self, Repository, Staged, Status, Update},
     import, index,
     jar::Inspector,
     launcher::Launcher,
@@ -102,9 +102,12 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
-    /// Commit every change of the project, new files included
+    /// Commit what is staged, or every tracked file when nothing is
     Commit {
         message: String,
+        /// Every change, staged or not. Unlike git's, it takes new files too
+        #[arg(long)]
+        all: bool,
     },
     /// Pull the commits of the remote, then download the missing files
     Pull,
@@ -469,7 +472,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Command::Commit { message } => Repository::new(&open()?.root).commit_all(&message)?,
+        Command::Commit { message, all } => commit(&open()?, &message, all)?,
         Command::Pull => {
             let project = open()?;
             report(&Repository::new(&project.root).pull()?);
@@ -1020,6 +1023,28 @@ fn download(project: &Project, store: &Store) -> Result<()> {
     Ok(())
 }
 
+fn commit(project: &Project, message: &str, all: bool) -> Result<()> {
+    const SHOWN: usize = 10;
+
+    let repository = Repository::new(&project.root);
+    if all {
+        return repository.commit_all(message);
+    }
+    let result = repository.commit(message);
+    let mut new = repository.changes()?;
+    new.retain(|change| !change.tracked);
+    if !new.is_empty() {
+        println!("New files left out, use \"git add\" or \"commit --all\" to take them:");
+        for change in new.iter().take(SHOWN) {
+            println!("  {}", change.path);
+        }
+        if new.len() > SHOWN {
+            println!("  and {} more", new.len() - SHOWN);
+        }
+    }
+    result
+}
+
 fn report(update: &Update) {
     match update {
         Update::Nothing => println!("Already up to date"),
@@ -1047,7 +1072,12 @@ fn status(project: &Project) -> Result<()> {
             Status::Deleted => "deleted",
             Status::Conflict => "conflict",
         };
-        println!("  {status:8} {}", change.path);
+        let staged = match change.staged {
+            Staged::No => "",
+            Staged::Partly => " (partly staged)",
+            Staged::Yes => " (staged)",
+        };
+        println!("  {status:8} {}{staged}", change.path);
     }
     let Ok((_, instance)) = instance(project) else {
         println!("No instance on this computer yet");

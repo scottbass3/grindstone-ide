@@ -315,9 +315,14 @@ impl Repository {
 
     /// What `commit` would record, to be compared like a version.
     pub fn next(&self) -> Result<String> {
-        if self.changes()?.iter().any(|c| c.staged != Staged::No) {
-            return self.line(&["write-tree"]);
-        }
+        let changes = self.changes()?;
+        let staging = match forgotten_half(&changes) {
+            Some(path) => vec!["add", "--all", "--", path],
+            None if changes.iter().any(|c| c.staged != Staged::No) => {
+                return self.line(&["write-tree"]);
+            }
+            None => vec!["add", "--update"],
+        };
         // Staging happens in a copy, for the real index to stay as it is.
         let index = self.line(&["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
         let copy = format!("{index}-grindstone");
@@ -327,7 +332,7 @@ impl Repository {
             command.env("GIT_INDEX_FILE", &copy).args(arguments);
             run(&mut command, &[0])
         };
-        let tree = run(&["add", "--update"]).and_then(|_| run(&["write-tree"]));
+        let tree = run(&staging).and_then(|_| run(&["write-tree"]));
         let _ = fs::remove_file(&copy);
         Ok(String::from_utf8_lossy(&tree?).trim().to_owned())
     }
@@ -366,7 +371,13 @@ impl Repository {
     pub fn commit(&self, message: &str) -> Result<()> {
         let changes = self.check_commit(message)?;
         let mut arguments = vec!["commit", "--quiet", "-m", message.trim()];
-        if changes.iter().all(|change| change.staged == Staged::No) {
+        if let Some(path) = forgotten_half(&changes) {
+            self.stage(&[path.to_owned()])?;
+        }
+        if changes.iter().all(|change| change.staged == Staged::No) && !self.is_merging() {
+            if changes.is_empty() {
+                bail!("No changes to commit");
+            }
             if !changes.iter().any(|change| change.tracked) {
                 bail!("No changes to commit: stage the new files first");
             }
@@ -987,6 +998,15 @@ impl Repository {
             })?;
         Ok(())
     }
+}
+
+/// `pack.toml` or `pack.lock`, when only the other one was staged from outside: a mod is in both.
+fn forgotten_half(changes: &[Change]) -> Option<&'static str> {
+    let is = |path: &str, staged| changes.iter().any(|c| c.path == path && c.staged == staged);
+    [(MANIFEST, LOCK), (LOCK, MANIFEST)]
+        .into_iter()
+        .find(|(half, other)| is(half, Staged::No) && is(other, Staged::Yes))
+        .map(|(half, _)| half)
 }
 
 struct MergedPack {

@@ -430,6 +430,20 @@ fn a_commit_takes_what_is_staged() {
     assert_eq!(staged()[1..], pack(Staged::Yes));
     repository.unstage(&paths("pack.toml")).unwrap();
     assert_eq!(staged()[1..], pack(Staged::No));
+
+    let is_added = Command::new("git")
+        .args(["add", "pack.lock"])
+        .current_dir(&ann.root)
+        .status()
+        .unwrap()
+        .success();
+    assert!(is_added);
+    assert_eq!(
+        paths_of(&repository.next().unwrap()),
+        ["pack.lock", "pack.toml"]
+    );
+    repository.commit("Update gamma").unwrap();
+    assert_eq!(staged(), [("content/config/new.toml".into(), Staged::No)]);
 }
 
 #[test]
